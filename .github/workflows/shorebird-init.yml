@@ -1,0 +1,25 @@
+name: Init Shorebird App
+
+on:
+  workflow_dispatch:
+
+jobs:
+  init:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Shorebird
+        uses: shorebirdtech/setup-shorebird@v1
+        with:
+          cache: true
+
+      - name: Initialize Shorebird and print shorebird.yaml
+        env:
+          SHOREBIRD_TOKEN: ${{ secrets.SHOREBIRD_TOKEN }}
+        run: |
+          shorebird init --display-name "QuickTools" --force
+          echo "===== COPY THIS INTO shorebird.yaml ====="
+          cat shorebird.yaml
+          echo "========================================="
