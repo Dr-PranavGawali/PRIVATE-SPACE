@@ -13,7 +13,6 @@ class _CalendarScreenState extends State<CalendarScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
     final formattedDate =
         '${_selectedDate.day}/${_selectedDate.month}/${_selectedDate.year}';
 
@@ -38,7 +37,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
           const SizedBox(height: 16),
           Card(
             child: ListTile(
-              leading: const Icon(Icons.event_note_outlined, color: AppTheme.gold),
+              leading:
+                  const Icon(Icons.event_note_outlined, color: AppTheme.gold),
               title: const Text('Selected Date'),
               subtitle: Text(formattedDate),
             ),
