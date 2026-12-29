@@ -37,6 +37,12 @@ jobs:
       - name: Get packages
         run: flutter pub get
 
+      - name: Ensure Android platform files exist
+        run: |
+          if [ ! -d "android/app/src" ]; then
+            flutter create --platforms=android --org com.pranavgawali --project-name quicktools .
+          fi
+
       - name: Analyze project
         run: flutter analyze --no-fatal-infos
 
