@@ -75,7 +75,7 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             UtilityCard(
               title: 'App Info',
-              subtitle: 'Version & status',
+              subtitle: 'Version & Status',
               icon: Icons.info_outline,
               onTap: () => setState(() => _currentIndex = 1),
             ),
