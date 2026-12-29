@@ -1,5 +1,8 @@
 import 'package:flutter/material.dart';
 import '../widgets/utility_card.dart';
+import 'calculator_screen.dart';
+import 'calendar_screen.dart';
+import 'notes_screen.dart';
 import 'settings_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -19,12 +22,9 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   int _currentIndex = 0;
 
-  void _showPlaceholder(String feature) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text('$feature — ready for utility implementation.'),
-        behavior: SnackBarBehavior.floating,
-      ),
+  void _open(Widget screen) {
+    Navigator.of(context).push(
+      MaterialPageRoute(builder: (_) => screen),
     );
   }
 
@@ -57,21 +57,21 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             UtilityCard(
               title: 'Notes',
-              subtitle: 'Quick local notes',
+              subtitle: '11th & 12th PCB',
               icon: Icons.note_alt_outlined,
-              onTap: () => _showPlaceholder('Notes'),
+              onTap: () => _open(const NotesScreen()),
             ),
             UtilityCard(
               title: 'Calculator',
               subtitle: 'Everyday math',
               icon: Icons.calculate_outlined,
-              onTap: () => _showPlaceholder('Calculator'),
+              onTap: () => _open(const CalculatorScreen()),
             ),
             UtilityCard(
               title: 'Calendar',
               subtitle: 'Schedule & dates',
               icon: Icons.calendar_month_outlined,
-              onTap: () => _showPlaceholder('Calendar'),
+              onTap: () => _open(const CalendarScreen()),
             ),
             UtilityCard(
               title: 'App Info',
