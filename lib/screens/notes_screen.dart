@@ -11,7 +11,7 @@ class NotesScreen extends StatefulWidget {
 class _NotesScreenState extends State<NotesScreen> {
   String _selectedClass = '11th';
 
-  final List> _subjects = const [
+  final _subjects = const [
     {'name': 'Physics', 'icon': Icons.bolt_outlined, 'desc': 'Notes & exercises'},
     {'name': 'Chemistry', 'icon': Icons.science_outlined, 'desc': 'Notes & exercises'},
     {'name': 'Biology', 'icon': Icons.biotech_outlined, 'desc': 'Notes & exercises'},
