@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import '../core/theme/app_theme.dart';
+import 'private_space_screen.dart';
 
 class CalculatorScreen extends StatefulWidget {
   const CalculatorScreen({super.key});
@@ -9,136 +9,134 @@ class CalculatorScreen extends StatefulWidget {
 }
 
 class _CalculatorScreenState extends State<CalculatorScreen> {
-  String _display = '0';
+  static const String _secretCode = '20.21';
+
   String _expression = '';
-  double? _firstOperand;
-  String? _operator;
-  bool _shouldResetDisplay = false;
+  String _result = '0';
 
-  void _onDigit(String digit) {
+  void _onButtonPressed(String value) {
     setState(() {
-      if (_shouldResetDisplay || _display == '0') {
-        _display = digit;
-        _shouldResetDisplay = false;
-      } else {
-        _display += digit;
-      }
-    });
-  }
-
-  void _onDecimal() {
-    setState(() {
-      if (_shouldResetDisplay) {
-        _display = '0.';
-        _shouldResetDisplay = false;
-      } else if (!_display.contains('.')) {
-        _display += '.';
-      }
-    });
-  }
-
-  void _onClear() {
-    setState(() {
-      _display = '0';
-      _expression = '';
-      _firstOperand = null;
-      _operator = null;
-      _shouldResetDisplay = false;
-    });
-  }
-
-  void _onBackspace() {
-    setState(() {
-      if (_shouldResetDisplay) return;
-      if (_display.length <= 1) {
-        _display = '0';
-      } else {
-        _display = _display.substring(0, _display.length - 1);
-      }
-    });
-  }
-
-  void _onOperator(String op) {
-    setState(() {
-      _firstOperand = double.tryParse(_display) ?? 0;
-      _operator = op;
-      _expression = '$_display $op';
-      _shouldResetDisplay = true;
-    });
-  }
-
-  void _onEquals() {
-    if (_firstOperand == null || _operator == null) return;
-    final secondOperand = double.tryParse(_display) ?? 0;
-    double result = 0;
-
-    switch (_operator) {
-      case '+':
-        result = _firstOperand! + secondOperand;
-        break;
-      case '-':
-        result = _firstOperand! - secondOperand;
-        break;
-      case '×':
-        result = _firstOperand! * secondOperand;
-        break;
-      case '÷':
-        if (secondOperand == 0) {
-          setState(() {
-            _display = 'Error';
-            _expression = '';
-            _firstOperand = null;
-            _operator = null;
-            _shouldResetDisplay = true;
-          });
-          return;
+      if (value == 'C') {
+        _expression = '';
+        _result = '0';
+      } else if (value == '⌫') {
+        if (_expression.isNotEmpty) {
+          _expression = _expression.substring(0, _expression.length - 1);
         }
-        result = _firstOperand! / secondOperand;
-        break;
+        _result = _expression.isEmpty ? '0' : _expression;
+      } else if (value == '=') {
+        _handleEquals();
+      } else {
+        // Prevent multiple dots in the same number segment
+        if (value == '.') {
+          final parts = _expression.split(RegExp(r'[+\-×÷]'));
+          if (parts.isNotEmpty && parts.last.contains('.')) return;
+        }
+        _expression += value;
+        _result = _expression;
+      }
+    });
+  }
+
+  void _handleEquals() {
+    final trimmed = _expression.trim();
+
+    // Secret unlock trigger
+    if (trimmed == _secretCode) {
+      _expression = '';
+      _result = '0';
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => const PrivateSpaceScreen()),
+      );
+      return;
     }
 
-    setState(() {
-      _expression = '$_expression $_display =';
-      _display = result == result.roundToDouble()
-          ? result.toInt().toString()
-          : result.toStringAsFixed(6).replaceFirst(RegExp(r'\.?0+$'), '');
-      _firstOperand = null;
-      _operator = null;
-      _shouldResetDisplay = true;
-    });
+    if (trimmed.isEmpty) return;
+
+    try {
+      final evaluated = _evaluateExpression(trimmed);
+      if (evaluated == evaluated.toInt()) {
+        _result = evaluated.toInt().toString();
+      } else {
+        _result = evaluated
+            .toStringAsFixed(6)
+            .replaceFirst(RegExp(r'0+$'), '')
+            .replaceFirst(RegExp(r'\.$'), '');
+      }
+      _expression = _result;
+    } catch (_) {
+      _result = 'Error';
+    }
+  }
+
+  // Clean expression evaluator supporting +, -, ×, ÷ with operator precedence
+  double _evaluateExpression(String expr) {
+    final normalized = expr.replaceAll('×', '*').replaceAll('÷', '/');
+    final tokens = RegExp(r'(\d+\.?\d*|[+\-*/])')
+        .allMatches(normalized)
+        .map((m) => m.group(0)!)
+        .toList();
+
+    if (tokens.isEmpty) return 0;
+
+    // Handle * and / first
+    final List<String> intermediate = [];
+    int i = 0;
+    while (i < tokens.length) {
+      final token = tokens[i];
+      if ((token == '*' || token == '/') &&
+          intermediate.isNotEmpty &&
+          i + 1 < tokens.length) {
+        final left = double.parse(intermediate.removeLast());
+        final right = double.parse(tokens[i + 1]);
+        if (token == '/' && right == 0) {
+          throw Exception('Division by zero');
+        }
+        intermediate.add((token == '*' ? left * right : left / right).toString());
+        i += 2;
+      } else {
+        intermediate.add(token);
+        i++;
+      }
+    }
+
+    // Handle + and -
+    double total = double.parse(intermediate[0]);
+    for (int j = 1; j < intermediate.length - 1; j += 2) {
+      final op = intermediate[j];
+      final num = double.parse(intermediate[j + 1]);
+      if (op == '+') total += num;
+      if (op == '-') total -= num;
+    }
+    return total;
   }
 
   Widget _buildButton(
     String label, {
-    required VoidCallback onTap,
-    Color? backgroundColor,
+    Color? bgColor,
     Color? textColor,
+    int flex = 1,
   }) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
-
     return Expanded(
+      flex: flex,
       child: Padding(
         padding: const EdgeInsets.all(6),
-        child: Material(
-          color: backgroundColor ??
-              (isDark ? AppTheme.darkSurface : AppTheme.pureWhite),
-          borderRadius: BorderRadius.circular(18),
-          child: InkWell(
-            borderRadius: BorderRadius.circular(18),
-            onTap: onTap,
-            child: Container(
-              height: 68,
-              alignment: Alignment.center,
-              child: Text(
-                label,
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w600,
-                  color: textColor ?? theme.colorScheme.onSurface,
-                ),
-              ),
+        child: ElevatedButton(
+          onPressed: () => _onButtonPressed(label),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: bgColor ?? theme.colorScheme.surfaceContainerHighest,
+            foregroundColor: textColor ?? theme.colorScheme.onSurface,
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
             ),
+            padding: const EdgeInsets.symmetric(vertical: 22),
+          ),
+          child: Text(
+            label,
+            style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600),
           ),
         ),
       ),
@@ -148,9 +146,14 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final opColor = theme.colorScheme.primaryContainer;
+    final opText = theme.colorScheme.onPrimaryContainer;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Calculator')),
+      appBar: AppBar(
+        title: const Text('Calculator'),
+        centerTitle: true,
+      ),
       body: SafeArea(
         child: Column(
           children: [
@@ -163,19 +166,27 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Text(
-                      _expression,
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        color: theme.colorScheme.onSurface.withValues(alpha: 0.5),
+                    if (_expression.isNotEmpty)
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        reverse: true,
+                        child: Text(
+                          _expression,
+                          style: TextStyle(
+                            fontSize: 22,
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
                       ),
-                    ),
                     const SizedBox(height: 8),
                     FittedBox(
                       fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerRight,
                       child: Text(
-                        _display,
-                        style: theme.textTheme.displayMedium?.copyWith(
-                          fontWeight: FontWeight.w700,
+                        _result,
+                        style: const TextStyle(
+                          fontSize: 56,
+                          fontWeight: FontWeight.bold,
                         ),
                       ),
                     ),
@@ -184,59 +195,52 @@ class _CalculatorScreenState extends State<CalculatorScreen> {
               ),
             ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               child: Column(
                 children: [
                   Row(
                     children: [
                       _buildButton('C',
-                          onTap: _onClear, textColor: AppTheme.gold),
-                      _buildButton('⌫', onTap: _onBackspace),
-                      _buildButton('÷',
-                          onTap: () => _onOperator('÷'),
-                          textColor: AppTheme.gold),
-                      _buildButton('×',
-                          onTap: () => _onOperator('×'),
-                          textColor: AppTheme.gold),
+                          bgColor: theme.colorScheme.errorContainer,
+                          textColor: theme.colorScheme.onErrorContainer),
+                      _buildButton('⌫', bgColor: opColor, textColor: opText),
+                      _buildButton('÷', bgColor: opColor, textColor: opText),
+                      _buildButton('×', bgColor: opColor, textColor: opText),
                     ],
                   ),
                   Row(
                     children: [
-                      _buildButton('7', onTap: () => _onDigit('7')),
-                      _buildButton('8', onTap: () => _onDigit('8')),
-                      _buildButton('9', onTap: () => _onDigit('9')),
-                      _buildButton('-',
-                          onTap: () => _onOperator('-'),
-                          textColor: AppTheme.gold),
+                      _buildButton('7'),
+                      _buildButton('8'),
+                      _buildButton('9'),
+                      _buildButton('-', bgColor: opColor, textColor: opText),
                     ],
                   ),
                   Row(
                     children: [
-                      _buildButton('4', onTap: () => _onDigit('4')),
-                      _buildButton('5', onTap: () => _onDigit('5')),
-                      _buildButton('6', onTap: () => _onDigit('6')),
-                      _buildButton('+',
-                          onTap: () => _onOperator('+'),
-                          textColor: AppTheme.gold),
+                      _buildButton('4'),
+                      _buildButton('5'),
+                      _buildButton('6'),
+                      _buildButton('+', bgColor: opColor, textColor: opText),
                     ],
                   ),
                   Row(
                     children: [
-                      _buildButton('1', onTap: () => _onDigit('1')),
-                      _buildButton('2', onTap: () => _onDigit('2')),
-                      _buildButton('3', onTap: () => _onDigit('3')),
+                      _buildButton('1'),
+                      _buildButton('2'),
+                      _buildButton('3'),
                       _buildButton(
                         '=',
-                        onTap: _onEquals,
-                        backgroundColor: AppTheme.gold,
-                        textColor: AppTheme.deepBackground,
+                        bgColor: theme.colorScheme.primary,
+                        textColor: theme.colorScheme.onPrimary,
                       ),
                     ],
                   ),
                   Row(
                     children: [
-                      _buildButton('0', onTap: () => _onDigit('0')),
-                      _buildButton('.', onTap: _onDecimal),
+                      _buildButton('0', flex: 2),
+                      _buildButton('.'),
+                      _buildButton('00'),
                     ],
                   ),
                 ],
