@@ -1,5 +1,5 @@
 name: quicktools
-description: QuickTools — 11th & 12th PCB study notes, calculator, and calendar.
+description: A new Flutter project.
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -10,13 +10,12 @@ dependencies:
   flutter:
     sdk: flutter
   cupertino_icons: ^1.0.8
+  image_picker: ^1.1.2
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^5.0.0
+  flutter_lints: ^4.0.0
 
 flutter:
   uses-material-design: true
-  assets:
-    - shorebird.yaml
