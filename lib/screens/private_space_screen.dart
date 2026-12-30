@@ -7,7 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'notes_screen.dart';
 
-typedef ChatRows = List<Map<String, dynamic>>;
+typedef ChatRows = List>;
 
 class _ChatThemePalette {
   final String name;
@@ -490,6 +490,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   bool _checkingAccess = true;
   String _accessStatus = 'pending'; // 'approved', 'pending', 'blocked'
   bool _isAdmin = false;
+  String? _allowedRoom;
 
   final List<_ChatThread> _threads = [
     _ChatThread(
@@ -532,6 +533,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         setState(() {
           _accessStatus = (existing['status'] as String?) ?? 'pending';
           _isAdmin = (existing['is_admin'] as bool?) ?? false;
+          _allowedRoom = existing['allowed_room'] as String?;
           _checkingAccess = false;
         });
         return;
@@ -655,10 +657,16 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                                         color: Color(0xFF56A876),
                                       ),
                                       onPressed: () async {
+                                        final roomId =
+                                            'room_${dId.length > 10 ? dId.substring(dId.length - 10) : dId}';
                                         await _supabase
                                             .from('device_access')
-                                            .update({'status': 'approved'}).eq(
-                                                'device_id', dId);
+                                            .update({
+                                              'status': 'approved',
+                                              'allowed_room':
+                                                  d['allowed_room'] ?? roomId,
+                                            })
+                                            .eq('device_id', dId);
                                       },
                                     ),
                                   if (status != 'blocked')
@@ -858,8 +866,29 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       );
     }
 
+    // Non-admins only see their own assigned private room
+    if (!_isAdmin && _allowedRoom != null && _allowedRoom!.isNotEmpty) {
+      final hasRoom = _threads.any((t) => t.id == _allowedRoom);
+      if (!hasRoom) {
+        _threads.clear();
+        _threads.add(
+          _ChatThread(
+            id: _allowedRoom!,
+            name: 'Admin',
+            initial: 'A',
+            avatarColor: const Color(0xFFD8E8DF),
+            isOnline: true,
+            lastSeenText: 'live sync',
+          ),
+        );
+      }
+    }
+
     final filtered = _threads.where((t) {
-      return t.name.toLowerCase().contains(_searchQuery.toLowerCase());
+      final matchesSearch =
+          t.name.toLowerCase().contains(_searchQuery.toLowerCase());
+      if (_isAdmin) return matchesSearch;
+      return matchesSearch && t.id == _allowedRoom;
     }).toList();
 
     return Theme(
@@ -1005,13 +1034,15 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             ),
           ],
         ),
-        floatingActionButton: FloatingActionButton(
-          backgroundColor: p.accent,
-          foregroundColor: Colors.white,
-          onPressed: _showAddChatDialog,
-          tooltip: 'Add chat',
-          child: const Icon(Icons.person_add_alt_1_rounded),
-        ),
+        floatingActionButton: _isAdmin
+            ? FloatingActionButton(
+                backgroundColor: p.accent,
+                foregroundColor: Colors.white,
+                onPressed: _showAddChatDialog,
+                tooltip: 'Add chat',
+                child: const Icon(Icons.person_add_alt_1_rounded),
+              )
+            : null,
       ),
     );
   }
