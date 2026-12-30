@@ -48,6 +48,12 @@ jobs:
             flutter create --platforms=android .
           fi
 
+      - name: Add INTERNET permission for Shorebird
+        run: |
+          if ! grep -q "android.permission.INTERNET" android/app/src/main/AndroidManifest.xml; then
+            sed -i '/<manifest /a \    <uses-permission android:name="android.permission.INTERNET" />' android/app/src/main/AndroidManifest.xml
+          fi
+
       - name: Disable failing lintVitalRelease task
         run: |
           if [ -f android/build.gradle ]; then
