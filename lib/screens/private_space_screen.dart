@@ -7,6 +7,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'notes_screen.dart';
 
+typedef ChatRows = List<Map<String, dynamic>>;
+
 class _ChatThemePalette {
   final String name;
   final Color bg;
@@ -601,7 +603,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             ),
             const SizedBox(height: 8),
             Expanded(
-              child: StreamBuilder<List>>(
+              child: StreamBuilder<ChatRows>(
                 stream: _supabase
                     .from('device_access')
                     .stream(primaryKey: ['device_id']).order('created_at'),
@@ -1260,7 +1262,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
           child: Column(
             children: [
               Expanded(
-                child: StreamBuilder<List>>(
+                child: StreamBuilder<ChatRows>(
                   stream: _supabase
                       .from('private_messages')
                       .stream(primaryKey: ['id'])
