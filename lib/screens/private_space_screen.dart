@@ -7,7 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'notes_screen.dart';
 
-typedef ChatRows = List>;
+typedef ChatRows = List<Map<String, dynamic>>;
 
 class _ChatThemePalette {
   final String name;
