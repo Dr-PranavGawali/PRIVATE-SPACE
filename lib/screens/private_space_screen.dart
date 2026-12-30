@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
@@ -491,6 +493,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   String _accessStatus = 'pending'; // 'approved', 'pending', 'blocked'
   bool _isAdmin = false;
   String? _allowedRoom;
+  Timer? _heartbeatTimer;
 
   final List<_ChatThread> _threads = [
     _ChatThread(
@@ -514,7 +517,87 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   @override
   void initState() {
     super.initState();
+    _loadLocalState();
     _verifyDeviceAccess();
+  }
+
+  Future<void> _saveLocalState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt('qt_theme_index', _settings.themeIndex);
+    await prefs.setDouble('qt_font_size', _settings.fontSize);
+    await prefs.setDouble('qt_bubble_radius', _settings.bubbleRadius);
+    await prefs.setString('qt_header_title', _settings.headerTitle);
+
+    final serialized = _threads.map((t) => {
+          'id': t.id,
+          'name': t.name,
+          'initial': t.initial,
+          'color': t.avatarColor.toARGB32(),
+          'wallpaper': t.wallpaperPath,
+        }).toList();
+    await prefs.setString('qt_threads_json', jsonEncode(serialized));
+  }
+
+  Future<void> _loadLocalState() async {
+    final prefs = await SharedPreferences.getInstance();
+    _settings.themeIndex = prefs.getInt('qt_theme_index') ?? 0;
+    _settings.fontSize = prefs.getDouble('qt_font_size') ?? 15.0;
+    _settings.bubbleRadius = prefs.getDouble('qt_bubble_radius') ?? 18.0;
+    _settings.headerTitle = prefs.getString('qt_header_title') ?? 'Notes Sync';
+
+    final raw = prefs.getString('qt_threads_json');
+    if (raw != null && raw.isNotEmpty) {
+      final decoded = jsonDecode(raw) as List;
+      _threads
+        ..clear()
+        ..addAll(decoded.map((item) {
+          final m = item as Map<String, dynamic>;
+          final t = _ChatThread(
+            id: m['id'] as String,
+            name: m['name'] as String,
+            initial: m['initial'] as String,
+            avatarColor: Color(m['color'] as int),
+            isOnline: false,
+            lastSeenText: 'offline',
+          );
+          t.wallpaperPath = m['wallpaper'] as String?;
+          return t;
+        }));
+    }
+    if (mounted) setState(() {});
+  }
+
+  void _startHeartbeat() {
+    if (_deviceId == null) return;
+    _updatePresence(true);
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(const Duration(seconds: 25), (_) {
+      _updatePresence(true);
+    });
+  }
+
+  Future<void> _updatePresence(bool online) async {
+    if (_deviceId == null) return;
+    try {
+      await _supabase.from('device_access').update({
+        'is_online': online,
+        'last_seen': DateTime.now().toUtc().toIso8601String(),
+      }).eq('device_id', _deviceId!);
+    } catch (_) {}
+  }
+
+  String _formatLastSeen(String? iso, bool isOnline) {
+    if (isOnline) return 'online';
+    if (iso == null) return 'last seen recently';
+    final dt = DateTime.tryParse(iso)?.toLocal();
+    if (dt == null) return 'last seen recently';
+    final diff = DateTime.now().difference(dt);
+    if (diff.inSeconds < 60) return 'online';
+    if (diff.inMinutes < 60) return 'last seen ${diff.inMinutes}m ago';
+    final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final minute = dt.minute.toString().padLeft(2, '0');
+    final period = dt.hour >= 12 ? 'PM' : 'AM';
+    return 'last seen at $hour:$minute $period';
   }
 
   Future<void> _verifyDeviceAccess() async {
@@ -536,6 +619,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
           _allowedRoom = existing['allowed_room'] as String?;
           _checkingAccess = false;
         });
+        _startHeartbeat();
         return;
       }
 
@@ -560,6 +644,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         _isAdmin = isFirstDevice;
         _checkingAccess = false;
       });
+      _startHeartbeat();
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -631,6 +716,9 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                       final status = (d['status'] as String?) ?? 'pending';
                       final isMe = dId == _deviceId;
                       final label = (d['label'] as String?) ?? 'Device';
+                      final online = (d['is_online'] as bool?) ?? false;
+                      final seenText =
+                          _formatLastSeen(d['last_seen'] as String?, online);
                       return ListTile(
                         title: Text(
                           isMe ? '$label (You)' : label,
@@ -640,7 +728,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                           ),
                         ),
                         subtitle: Text(
-                          '${dId.substring(0, dId.length > 16 ? 16 : dId.length)}... • $status',
+                          '${dId.substring(0, dId.length > 16 ? 16 : dId.length)}... • $status • $seenText',
                           style: TextStyle(color: p.textMuted, fontSize: 12),
                         ),
                         trailing: isMe
@@ -765,6 +853,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                   ),
                 );
               });
+              _saveLocalState();
               Navigator.pop(ctx);
             },
             style: ElevatedButton.styleFrom(
@@ -783,6 +872,8 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
 
   @override
   void dispose() {
+    _heartbeatTimer?.cancel();
+    _updatePresence(false);
     _searchController.dispose();
     super.dispose();
   }
@@ -927,8 +1018,14 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             IconButton(
               tooltip: 'Customize UI',
               icon: Icon(Icons.palette_outlined, color: p.textDark),
-              onPressed: () =>
-                  _showCustomizeSheet(context, _settings, () => setState(() {})),
+              onPressed: () => _showCustomizeSheet(
+                context,
+                _settings,
+                () {
+                  setState(() {});
+                  _saveLocalState();
+                },
+              ),
             ),
             IconButton(
               tooltip: '11th & 12th Notes',
@@ -1022,7 +1119,10 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                                   thread: thread,
                                   deviceId: _deviceId!,
                                   settings: _settings,
-                                  onThemeChanged: () => setState(() {}),
+                                  onThemeChanged: () {
+                                    setState(() {});
+                                    _saveLocalState();
+                                  },
                                 ),
                               ),
                             );
