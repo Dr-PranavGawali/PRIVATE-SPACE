@@ -83,17 +83,10 @@ const List<_ChatThemePalette> _kThemes = [
 ];
 
 class _UiSettings {
-  int themeIndex;
-  double fontSize;
-  double bubbleRadius;
-  String headerTitle;
-
-  _UiSettings({
-    this.themeIndex = 0,
-    this.fontSize = 15.0,
-    this.bubbleRadius = 18.0,
-    this.headerTitle = 'Notes Sync',
-  });
+  int themeIndex = 0;
+  double fontSize = 15.0;
+  double bubbleRadius = 18.0;
+  String headerTitle = 'Notes Sync';
 
   _ChatThemePalette get palette => _kThemes[themeIndex];
 }
@@ -150,7 +143,6 @@ class _ChatThread {
     required this.avatarColor,
     this.isOnline = true,
     this.lastSeenText = 'last seen today',
-    this.wallpaperPath,
     List<_ChatMessage>? messages,
   }) : messages = messages ?? [];
 }
