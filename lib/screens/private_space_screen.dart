@@ -1,7 +1,10 @@
 import 'dart:io';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 import 'notes_screen.dart';
 
 class _ChatThemePalette {
@@ -91,50 +94,14 @@ class _UiSettings {
   _ChatThemePalette get palette => _kThemes[themeIndex];
 }
 
-class _ChatMessage {
-  final String id;
-  final String text;
-  final bool isMe;
-  final String time;
-  final String? replyToText;
-  final String? reaction;
-  final bool isSeen;
-
-  const _ChatMessage({
-    required this.id,
-    required this.text,
-    required this.isMe,
-    required this.time,
-    this.replyToText,
-    this.reaction,
-    this.isSeen = true,
-  });
-
-  _ChatMessage copyWith({
-    String? reaction,
-    bool clearReaction = false,
-  }) {
-    return _ChatMessage(
-      id: id,
-      text: text,
-      isMe: isMe,
-      time: time,
-      replyToText: replyToText,
-      reaction: clearReaction ? null : (reaction ?? this.reaction),
-      isSeen: isSeen,
-    );
-  }
-}
-
 class _ChatThread {
   final String id;
-  String name; // Editable nickname
+  String name;
   String initial;
   final Color avatarColor;
   final bool isOnline;
   String lastSeenText;
-  String? wallpaperPath; // Local gallery image path
-  final List<_ChatMessage> messages;
+  String? wallpaperPath;
 
   _ChatThread({
     required this.id,
@@ -143,8 +110,19 @@ class _ChatThread {
     required this.avatarColor,
     this.isOnline = true,
     this.lastSeenText = 'last seen today',
-    List<_ChatMessage>? messages,
-  }) : messages = messages ?? [];
+  });
+}
+
+Future<String> _getOrCreateDeviceId() async {
+  final prefs = await SharedPreferences.getInstance();
+  var id = prefs.getString('qt_device_id');
+  if (id == null || id.isEmpty) {
+    final rand = Random();
+    id =
+        'dev_${DateTime.now().millisecondsSinceEpoch}_${rand.nextInt(999999).toString().padLeft(6, '0')}';
+    await prefs.setString('qt_device_id', id);
+  }
+  return id;
 }
 
 void _showCustomizeSheet(
@@ -185,7 +163,7 @@ void _showCustomizeSheet(
                     width: 38,
                     height: 4,
                     decoration: BoxDecoration(
-                      color: p.textMuted.withOpacity(0.35),
+                      color: p.textMuted.withValues(alpha: 0.35),
                       borderRadius: BorderRadius.circular(10),
                     ),
                   ),
@@ -200,8 +178,6 @@ void _showCustomizeSheet(
                   ),
                 ),
                 const SizedBox(height: 16),
-
-                // 1. Nickname (inside chat) or Header Title (on hub)
                 Text(
                   activeThread != null ? 'Nickname' : 'Header Title',
                   style: TextStyle(
@@ -228,9 +204,8 @@ void _showCustomizeSheet(
                     onChanged();
                   },
                   decoration: InputDecoration(
-                    hintText: activeThread != null
-                        ? 'Enter nickname'
-                        : 'Notes Sync',
+                    hintText:
+                        activeThread != null ? 'Enter nickname' : 'Notes Sync',
                     hintStyle: TextStyle(color: p.textMuted),
                     filled: true,
                     fillColor: p.bg,
@@ -245,8 +220,6 @@ void _showCustomizeSheet(
                   ),
                 ),
                 const SizedBox(height: 18),
-
-                // 2. Theme Colors
                 Text(
                   'Theme',
                   style: TextStyle(
@@ -309,8 +282,6 @@ void _showCustomizeSheet(
                     },
                   ),
                 ),
-
-                // 3. Gallery Wallpaper Picker (when inside a chat)
                 if (activeThread != null) ...[
                   const SizedBox(height: 18),
                   Text(
@@ -345,7 +316,10 @@ void _showCustomizeSheet(
                               borderRadius: BorderRadius.circular(14),
                             ),
                           ),
-                          icon: const Icon(Icons.photo_library_outlined, size: 18),
+                          icon: const Icon(
+                            Icons.photo_library_outlined,
+                            size: 18,
+                          ),
                           label: const Text('Pick from Gallery'),
                         ),
                       ),
@@ -367,10 +341,7 @@ void _showCustomizeSheet(
                     ],
                   ),
                 ],
-
                 const SizedBox(height: 18),
-
-                // 4. Bubble Corners
                 Text(
                   'Bubble Corners',
                   style: TextStyle(
@@ -417,8 +388,6 @@ void _showCustomizeSheet(
                   ],
                 ),
                 const SizedBox(height: 18),
-
-                // 5. Text Size
                 Text(
                   'Text Size',
                   style: TextStyle(
@@ -510,9 +479,15 @@ class PrivateSpaceScreen extends StatefulWidget {
 }
 
 class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
+  final _supabase = Supabase.instance.client;
   final _UiSettings _settings = _UiSettings();
   final TextEditingController _searchController = TextEditingController();
   String _searchQuery = '';
+
+  String? _deviceId;
+  bool _checkingAccess = true;
+  String _accessStatus = 'pending'; // 'approved', 'pending', 'blocked'
+  bool _isAdmin = false;
 
   final List<_ChatThread> _threads = [
     _ChatThread(
@@ -521,22 +496,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       initial: 'T',
       avatarColor: const Color(0xFFF2D7D9),
       isOnline: true,
-      lastSeenText: 'last seen today at 2:10 PM',
-      messages: [
-        const _ChatMessage(
-          id: 't1',
-          text: 'Hey, I checked the Physics notes too.',
-          isMe: false,
-          time: '2:08 PM',
-        ),
-        const _ChatMessage(
-          id: 't2',
-          text: 'Nice! Swipe right on any message to reply.',
-          isMe: true,
-          time: '2:09 PM',
-          reaction: '❤️',
-        ),
-      ],
+      lastSeenText: 'live sync',
     ),
     _ChatThread(
       id: 'friend_1',
@@ -544,17 +504,188 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       initial: 'F',
       avatarColor: const Color(0xFFD8E8DF),
       isOnline: false,
-      lastSeenText: 'last seen today at 1:15 PM',
-      messages: [
-        const _ChatMessage(
-          id: 'f1',
-          text: 'Bro send the assignment pdf when free.',
-          isMe: false,
-          time: '1:10 PM',
-        ),
-      ],
+      lastSeenText: 'live sync',
     ),
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    _verifyDeviceAccess();
+  }
+
+  Future<void> _verifyDeviceAccess() async {
+    try {
+      final id = await _getOrCreateDeviceId();
+      _deviceId = id;
+
+      final existing = await _supabase
+          .from('device_access')
+          .select()
+          .eq('device_id', id)
+          .maybeSingle();
+
+      if (existing != null) {
+        if (!mounted) return;
+        setState(() {
+          _accessStatus = (existing['status'] as String?) ?? 'pending';
+          _isAdmin = (existing['is_admin'] as bool?) ?? false;
+          _checkingAccess = false;
+        });
+        return;
+      }
+
+      // First ever device becomes Admin automatically
+      final anyDevices = await _supabase
+          .from('device_access')
+          .select('device_id')
+          .limit(1);
+
+      final isFirstDevice = anyDevices.isEmpty;
+
+      await _supabase.from('device_access').insert({
+        'device_id': id,
+        'label': isFirstDevice ? 'Admin Phone' : 'New Phone',
+        'status': isFirstDevice ? 'approved' : 'pending',
+        'is_admin': isFirstDevice,
+      });
+
+      if (!mounted) return;
+      setState(() {
+        _accessStatus = isFirstDevice ? 'approved' : 'pending';
+        _isAdmin = isFirstDevice;
+        _checkingAccess = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _accessStatus = 'error';
+        _checkingAccess = false;
+      });
+    }
+  }
+
+  void _openAdminSheet() {
+    final p = _settings.palette;
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: p.appBar,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.55,
+        minChildSize: 0.35,
+        maxChildSize: 0.85,
+        builder: (ctx, scrollCtrl) => Column(
+          children: [
+            const SizedBox(height: 12),
+            Container(
+              width: 38,
+              height: 4,
+              decoration: BoxDecoration(
+                color: p.textMuted.withValues(alpha: 0.35),
+                borderRadius: BorderRadius.circular(10),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'Device Approvals',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w600,
+                color: p.textDark,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Expanded(
+              child: StreamBuilder<List>>(
+                stream: _supabase
+                    .from('device_access')
+                    .stream(primaryKey: ['device_id']).order('created_at'),
+                builder: (ctx, snap) {
+                  if (!snap.hasData) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  final devices = snap.data!;
+                  if (devices.isEmpty) {
+                    return Center(
+                      child: Text(
+                        'No devices yet',
+                        style: TextStyle(color: p.textMuted),
+                      ),
+                    );
+                  }
+                  return ListView.builder(
+                    controller: scrollCtrl,
+                    itemCount: devices.length,
+                    itemBuilder: (_, i) {
+                      final d = devices[i];
+                      final dId = d['device_id'] as String;
+                      final status = (d['status'] as String?) ?? 'pending';
+                      final isMe = dId == _deviceId;
+                      final label = (d['label'] as String?) ?? 'Device';
+                      return ListTile(
+                        title: Text(
+                          isMe ? '$label (You)' : label,
+                          style: TextStyle(
+                            color: p.textDark,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '${dId.substring(0, dId.length > 16 ? 16 : dId.length)}... • $status',
+                          style: TextStyle(color: p.textMuted, fontSize: 12),
+                        ),
+                        trailing: isMe
+                            ? const Icon(Icons.verified_user,
+                                color: Color(0xFF56A876))
+                            : Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (status != 'approved')
+                                    IconButton(
+                                      tooltip: 'Approve',
+                                      icon: const Icon(
+                                        Icons.check_circle_outline,
+                                        color: Color(0xFF56A876),
+                                      ),
+                                      onPressed: () async {
+                                        await _supabase
+                                            .from('device_access')
+                                            .update({'status': 'approved'}).eq(
+                                                'device_id', dId);
+                                      },
+                                    ),
+                                  if (status != 'blocked')
+                                    IconButton(
+                                      tooltip: 'Block',
+                                      icon: const Icon(
+                                        Icons.block,
+                                        color: Color(0xFFC85A53),
+                                      ),
+                                      onPressed: () async {
+                                        await _supabase
+                                            .from('device_access')
+                                            .update({'status': 'blocked'}).eq(
+                                                'device_id', dId);
+                                      },
+                                    ),
+                                ],
+                              ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   void _openNotesPanic() {
     Navigator.of(context).pushReplacement(
@@ -583,7 +714,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         backgroundColor: p.appBar,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: Text(
-          'New Chat',
+          'New Chat Room',
           style: TextStyle(color: p.textDark, fontWeight: FontWeight.w600),
         ),
         content: TextField(
@@ -592,7 +723,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
           style: TextStyle(color: p.textDark),
           textCapitalization: TextCapitalization.words,
           decoration: InputDecoration(
-            hintText: 'Enter name',
+            hintText: 'Room name (e.g. Tannu)',
             hintStyle: TextStyle(color: p.textMuted),
             filled: true,
             fillColor: p.bg,
@@ -611,15 +742,16 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             onPressed: () {
               final name = nameController.text.trim();
               if (name.isEmpty) return;
+              final roomId = name.toLowerCase().replaceAll(RegExp(r'\s+'), '_');
               setState(() {
                 _threads.add(
                   _ChatThread(
-                    id: DateTime.now().microsecondsSinceEpoch.toString(),
+                    id: roomId,
                     name: name,
                     initial: name[0].toUpperCase(),
                     avatarColor: palette[_threads.length % palette.length],
                     isOnline: false,
-                    lastSeenText: 'offline',
+                    lastSeenText: 'live sync',
                   ),
                 );
               });
@@ -648,6 +780,82 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   @override
   Widget build(BuildContext context) {
     final p = _settings.palette;
+
+    if (_checkingAccess) {
+      return Scaffold(
+        backgroundColor: p.bg,
+        body: Center(
+          child: CircularProgressIndicator(color: p.accent),
+        ),
+      );
+    }
+
+    if (_accessStatus != 'approved') {
+      return Scaffold(
+        backgroundColor: p.bg,
+        appBar: AppBar(
+          backgroundColor: p.appBar,
+          title: Text('Notes Sync', style: TextStyle(color: p.textDark)),
+          actions: [
+            IconButton(
+              icon: Icon(Icons.menu_book_outlined, color: p.textDark),
+              onPressed: _openNotesPanic,
+            ),
+          ],
+        ),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  _accessStatus == 'blocked'
+                      ? Icons.block_rounded
+                      : Icons.hourglass_top_rounded,
+                  size: 48,
+                  color: _accessStatus == 'blocked'
+                      ? const Color(0xFFC85A53)
+                      : p.accent,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  _accessStatus == 'blocked'
+                      ? 'Access denied'
+                      : _accessStatus == 'error'
+                          ? 'Check your internet connection'
+                          : 'Waiting for admin approval',
+                  style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.w600,
+                    color: p.textDark,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                if (_deviceId != null)
+                  Text(
+                    'ID: $_deviceId',
+                    style: TextStyle(color: p.textMuted, fontSize: 12),
+                  ),
+                const SizedBox(height: 20),
+                ElevatedButton(
+                  onPressed: () {
+                    setState(() => _checkingAccess = true);
+                    _verifyDeviceAccess();
+                  },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: p.accent,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text('Check Again'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     final filtered = _threads.where((t) {
       return t.name.toLowerCase().contains(_searchQuery.toLowerCase());
     }).toList();
@@ -678,6 +886,13 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             ),
           ),
           actions: [
+            if (_isAdmin)
+              IconButton(
+                tooltip: 'Device Approvals',
+                icon: Icon(Icons.admin_panel_settings_outlined,
+                    color: p.textDark),
+                onPressed: _openAdminSheet,
+              ),
             IconButton(
               tooltip: 'Customize UI',
               icon: Icon(Icons.palette_outlined, color: p.textDark),
@@ -733,50 +948,26 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                         height: 1,
                         indent: 76,
                         endIndent: 16,
-                        color: p.textMuted.withOpacity(0.16),
+                        color: p.textMuted.withValues(alpha: 0.16),
                       ),
                       itemBuilder: (context, index) {
                         final thread = filtered[index];
-                        final lastMsg = thread.messages.isNotEmpty
-                            ? thread.messages.last
-                            : null;
                         return ListTile(
                           contentPadding: const EdgeInsets.symmetric(
                             horizontal: 16,
                             vertical: 4,
                           ),
-                          leading: Stack(
-                            children: [
-                              CircleAvatar(
-                                radius: 25,
-                                backgroundColor: thread.avatarColor,
-                                child: Text(
-                                  thread.initial,
-                                  style: const TextStyle(
-                                    fontSize: 18,
-                                    fontWeight: FontWeight.w600,
-                                    color: Color(0xFF2B2D2F),
-                                  ),
-                                ),
+                          leading: CircleAvatar(
+                            radius: 25,
+                            backgroundColor: thread.avatarColor,
+                            child: Text(
+                              thread.initial,
+                              style: const TextStyle(
+                                fontSize: 18,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFF2B2D2F),
                               ),
-                              if (thread.isOnline)
-                                Positioned(
-                                  right: 1,
-                                  bottom: 1,
-                                  child: Container(
-                                    width: 12,
-                                    height: 12,
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFF56A876),
-                                      shape: BoxShape.circle,
-                                      border: Border.all(
-                                        color: p.bg,
-                                        width: 2,
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                            ],
+                            ),
                           ),
                           title: Text(
                             thread.name,
@@ -787,19 +978,10 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                             ),
                           ),
                           subtitle: Text(
-                            lastMsg?.text ?? 'No messages yet',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+                            'Tap to open live chat',
                             style: TextStyle(
                               color: p.textMuted,
                               fontSize: 13.5,
-                            ),
-                          ),
-                          trailing: Text(
-                            lastMsg?.time ?? '',
-                            style: TextStyle(
-                              color: p.textMuted,
-                              fontSize: 11.5,
                             ),
                           ),
                           onTap: () async {
@@ -807,6 +989,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                               MaterialPageRoute(
                                 builder: (_) => _ChatRoomScreen(
                                   thread: thread,
+                                  deviceId: _deviceId!,
                                   settings: _settings,
                                   onThemeChanged: () => setState(() {}),
                                 ),
@@ -834,11 +1017,13 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
 
 class _ChatRoomScreen extends StatefulWidget {
   final _ChatThread thread;
+  final String deviceId;
   final _UiSettings settings;
   final VoidCallback onThemeChanged;
 
   const _ChatRoomScreen({
     required this.thread,
+    required this.deviceId,
     required this.settings,
     required this.onThemeChanged,
   });
@@ -848,48 +1033,40 @@ class _ChatRoomScreen extends StatefulWidget {
 }
 
 class _ChatRoomScreenState extends State<_ChatRoomScreen> {
+  final _supabase = Supabase.instance.client;
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
 
-  late bool _isOnline;
-  _ChatMessage? _replyingTo;
+  Map<String, dynamic>? _replyingTo;
 
-  @override
-  void initState() {
-    super.initState();
-    _isOnline = widget.thread.isOnline;
-  }
-
-  String _formatNow() {
-    final now = TimeOfDay.now();
-    final hour = now.hourOfPeriod == 0 ? 12 : now.hourOfPeriod;
-    final minute = now.minute.toString().padLeft(2, '0');
-    final period = now.period == DayPeriod.am ? 'AM' : 'PM';
+  String _formatTime(String? iso) {
+    final dt = iso != null ? DateTime.tryParse(iso)?.toLocal() : DateTime.now();
+    if (dt == null) return '';
+    final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+    final minute = dt.minute.toString().padLeft(2, '0');
+    final period = dt.hour >= 12 ? 'PM' : 'AM';
     return '$hour:$minute $period';
   }
 
-  void _sendMessage() {
+  Future<void> _sendMessage() async {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
 
-    setState(() {
-      widget.thread.messages.add(
-        _ChatMessage(
-          id: DateTime.now().microsecondsSinceEpoch.toString(),
-          text: text,
-          isMe: true,
-          time: _formatNow(),
-          replyToText: _replyingTo?.text,
-        ),
-      );
-      _messageController.clear();
-      _replyingTo = null;
+    final replyText = _replyingTo?['text'] as String?;
+    _messageController.clear();
+    setState(() => _replyingTo = null);
+
+    await _supabase.from('private_messages').insert({
+      'room_id': widget.thread.id,
+      'sender_id': widget.deviceId,
+      'text': text,
+      'reply_to_text': replyText,
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent,
+          _scrollController.position.maxScrollExtent + 80,
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOut,
         );
@@ -897,69 +1074,22 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     });
   }
 
-  void _deleteMessage(String id) {
-    setState(() {
-      widget.thread.messages.removeWhere((m) => m.id == id);
-      if (_replyingTo?.id == id) _replyingTo = null;
-    });
+  Future<void> _deleteMessage(String id) async {
+    await _supabase.from('private_messages').delete().eq('id', id);
   }
 
-  void _setReaction(String id, String emoji) {
-    setState(() {
-      final index = widget.thread.messages.indexWhere((m) => m.id == id);
-      if (index != -1) {
-        final current = widget.thread.messages[index];
-        widget.thread.messages[index] = current.reaction == emoji
-            ? current.copyWith(clearReaction: true)
-            : current.copyWith(reaction: emoji);
-      }
-    });
+  Future<void> _setReaction(String id, String? current, String emoji) async {
+    await _supabase.from('private_messages').update({
+      'reaction': current == emoji ? null : emoji,
+    }).eq('id', id);
   }
 
-  void _confirmClearChat() {
+  void _showMessageActions(Map<String, dynamic> msg, bool isMe) {
     final p = widget.settings.palette;
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: p.appBar,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Text(
-          'Clear chat?',
-          style: TextStyle(color: p.textDark, fontWeight: FontWeight.w600),
-        ),
-        content: Text(
-          'All messages with ${widget.thread.name} will be removed.',
-          style: TextStyle(color: p.textMuted),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: Text('Cancel', style: TextStyle(color: p.textMuted)),
-          ),
-          TextButton(
-            onPressed: () {
-              setState(() {
-                widget.thread.messages.clear();
-                _replyingTo = null;
-              });
-              Navigator.pop(ctx);
-            },
-            child: const Text(
-              'Clear',
-              style: TextStyle(
-                color: Color(0xFFC85A53),
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  void _showMessageActions(_ChatMessage msg) {
-    final p = widget.settings.palette;
+    final id = msg['id'] as String;
+    final currentReaction = msg['reaction'] as String?;
     final reactions = ['❤️', '😊', '👍', '✨', '😂'];
+
     showModalBottomSheet(
       context: context,
       backgroundColor: p.appBar,
@@ -975,12 +1105,12 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                 children: reactions.map((emoji) {
-                  final selected = msg.reaction == emoji;
+                  final selected = currentReaction == emoji;
                   return InkWell(
                     borderRadius: BorderRadius.circular(30),
                     onTap: () {
                       Navigator.pop(ctx);
-                      _setReaction(msg.id, emoji);
+                      _setReaction(id, currentReaction, emoji);
                     },
                     child: Container(
                       padding: const EdgeInsets.all(10),
@@ -994,7 +1124,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                 }).toList(),
               ),
               const SizedBox(height: 12),
-              Divider(height: 1, color: p.textMuted.withOpacity(0.2)),
+              Divider(height: 1, color: p.textMuted.withValues(alpha: 0.2)),
               ListTile(
                 leading: Icon(Icons.reply_rounded, color: p.accent),
                 title: Text('Reply', style: TextStyle(color: p.textDark)),
@@ -1009,12 +1139,12 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                   color: Color(0xFFC85A53),
                 ),
                 title: Text(
-                  msg.isMe ? 'Unsend / Delete' : 'Delete for me',
+                  isMe ? 'Unsend / Delete' : 'Delete',
                   style: const TextStyle(color: Color(0xFFC85A53)),
                 ),
                 onTap: () {
                   Navigator.pop(ctx);
-                  _deleteMessage(msg.id);
+                  _deleteMessage(id);
                 },
               ),
             ],
@@ -1034,7 +1164,6 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   @override
   Widget build(BuildContext context) {
     final p = widget.settings.palette;
-    final messages = widget.thread.messages;
     final wallpaper = widget.thread.wallpaperPath;
 
     return Theme(
@@ -1081,28 +1210,9 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                       color: p.textDark,
                     ),
                   ),
-                  Row(
-                    children: [
-                      Container(
-                        width: 7,
-                        height: 7,
-                        decoration: BoxDecoration(
-                          color: _isOnline
-                              ? const Color(0xFF56A876)
-                              : const Color(0xFFB5B9BD),
-                          shape: BoxShape.circle,
-                        ),
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _isOnline ? 'Online' : widget.thread.lastSeenText,
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: p.textMuted,
-                          fontWeight: FontWeight.w400,
-                        ),
-                      ),
-                    ],
+                  Text(
+                    'live sync',
+                    style: TextStyle(fontSize: 11.5, color: p.textMuted),
                   ),
                 ],
               ),
@@ -1132,64 +1242,6 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                 );
               },
             ),
-            PopupMenuButton<String>(
-              icon: Icon(Icons.more_vert_rounded, color: p.textDark),
-              color: p.appBar,
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(14),
-              ),
-              onSelected: (value) {
-                if (value == 'clear') {
-                  _confirmClearChat();
-                } else if (value == 'toggle_status') {
-                  setState(() {
-                    _isOnline = !_isOnline;
-                    if (!_isOnline) {
-                      widget.thread.lastSeenText =
-                          'last seen today at ${_formatNow()}';
-                    }
-                  });
-                }
-              },
-              itemBuilder: (ctx) => [
-                PopupMenuItem(
-                  value: 'toggle_status',
-                  child: Row(
-                    children: [
-                      Icon(
-                        _isOnline
-                            ? Icons.visibility_off_outlined
-                            : Icons.visibility_outlined,
-                        size: 19,
-                        color: p.textDark,
-                      ),
-                      const SizedBox(width: 10),
-                      Text(
-                        _isOnline ? 'Show Last Seen' : 'Show Online',
-                        style: TextStyle(color: p.textDark),
-                      ),
-                    ],
-                  ),
-                ),
-                const PopupMenuItem(
-                  value: 'clear',
-                  child: Row(
-                    children: [
-                      Icon(
-                        Icons.cleaning_services_outlined,
-                        size: 19,
-                        color: Color(0xFFC85A53),
-                      ),
-                      SizedBox(width: 10),
-                      Text(
-                        'Clear Chat',
-                        style: TextStyle(color: Color(0xFFC85A53)),
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
           ],
         ),
         body: Container(
@@ -1199,7 +1251,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                     image: FileImage(File(wallpaper)),
                     fit: BoxFit.cover,
                     colorFilter: ColorFilter.mode(
-                      p.bg.withOpacity(p.isDark ? 0.45 : 0.25),
+                      p.bg.withValues(alpha: p.isDark ? 0.45 : 0.25),
                       BlendMode.srcATop,
                     ),
                   ),
@@ -1208,28 +1260,46 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
           child: Column(
             children: [
               Expanded(
-                child: messages.isEmpty
-                    ? Center(
+                child: StreamBuilder<List>>(
+                  stream: _supabase
+                      .from('private_messages')
+                      .stream(primaryKey: ['id'])
+                      .eq('room_id', widget.thread.id)
+                      .order('created_at', ascending: true),
+                  builder: (context, snapshot) {
+                    if (!snapshot.hasData) {
+                      return Center(
+                        child: CircularProgressIndicator(color: p.accent),
+                      );
+                    }
+                    final messages = snapshot.data!;
+                    if (messages.isEmpty) {
+                      return Center(
                         child: Text(
                           'Say hi to ${widget.thread.name}',
                           style: TextStyle(color: p.textMuted, fontSize: 14),
                         ),
-                      )
-                    : ListView.builder(
-                        controller: _scrollController,
-                        padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
-                        itemCount: messages.length,
-                        itemBuilder: (context, index) {
-                          return _SwipeToReplyBubble(
-                            accentColor: p.accent,
-                            onSwipeReply: () {
-                              HapticFeedback.lightImpact();
-                              setState(() => _replyingTo = messages[index]);
-                            },
-                            child: _buildMessageBubble(messages[index], p),
-                          );
-                        },
-                      ),
+                      );
+                    }
+                    return ListView.builder(
+                      controller: _scrollController,
+                      padding: const EdgeInsets.fromLTRB(14, 14, 14, 10),
+                      itemCount: messages.length,
+                      itemBuilder: (context, index) {
+                        final msg = messages[index];
+                        final isMe = msg['sender_id'] == widget.deviceId;
+                        return _SwipeToReplyBubble(
+                          accentColor: p.accent,
+                          onSwipeReply: () {
+                            HapticFeedback.lightImpact();
+                            setState(() => _replyingTo = msg);
+                          },
+                          child: _buildMessageBubble(msg, isMe, p),
+                        );
+                      },
+                    );
+                  },
+                ),
               ),
               if (_replyingTo != null)
                 Container(
@@ -1252,7 +1322,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              _replyingTo!.isMe ? 'Replying to you' : 'Replying',
+                              'Replying',
                               style: TextStyle(
                                 fontSize: 11,
                                 fontWeight: FontWeight.w600,
@@ -1261,7 +1331,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              _replyingTo!.text,
+                              (_replyingTo!['text'] as String?) ?? '',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -1296,7 +1366,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                             borderRadius: BorderRadius.circular(26),
                             boxShadow: [
                               BoxShadow(
-                                color: Colors.black.withOpacity(0.05),
+                                color: Colors.black.withValues(alpha: 0.05),
                                 blurRadius: 8,
                                 offset: const Offset(0, 2),
                               ),
@@ -1349,35 +1419,44 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     );
   }
 
-  Widget _buildMessageBubble(_ChatMessage msg, _ChatThemePalette p) {
+  Widget _buildMessageBubble(
+    Map<String, dynamic> msg,
+    bool isMe,
+    _ChatThemePalette p,
+  ) {
     final r = widget.settings.bubbleRadius;
+    final text = (msg['text'] as String?) ?? '';
+    final replyTo = msg['reply_to_text'] as String?;
+    final reaction = msg['reaction'] as String?;
+    final time = _formatTime(msg['created_at'] as String?);
+
     return GestureDetector(
-      onLongPress: () => _showMessageActions(msg),
+      onLongPress: () => _showMessageActions(msg, isMe),
       child: Align(
-        alignment: msg.isMe ? Alignment.centerRight : Alignment.centerLeft,
+        alignment: isMe ? Alignment.centerRight : Alignment.centerLeft,
         child: Stack(
           clipBehavior: Clip.none,
           children: [
             Container(
               margin: EdgeInsets.only(
                 top: 4,
-                bottom: msg.reaction != null ? 14 : 6,
+                bottom: reaction != null ? 14 : 6,
               ),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               constraints: BoxConstraints(
                 maxWidth: MediaQuery.of(context).size.width * 0.78,
               ),
               decoration: BoxDecoration(
-                color: msg.isMe ? p.myBubble : p.otherBubble,
+                color: isMe ? p.myBubble : p.otherBubble,
                 borderRadius: BorderRadius.only(
                   topLeft: Radius.circular(r),
                   topRight: Radius.circular(r),
-                  bottomLeft: Radius.circular(msg.isMe ? r : 4),
-                  bottomRight: Radius.circular(msg.isMe ? 4 : r),
+                  bottomLeft: Radius.circular(isMe ? r : 4),
+                  bottomRight: Radius.circular(isMe ? 4 : r),
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withOpacity(0.05),
+                    color: Colors.black.withValues(alpha: 0.05),
                     blurRadius: 6,
                     offset: const Offset(0, 2),
                   ),
@@ -1386,7 +1465,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (msg.replyToText != null)
+                  if (replyTo != null && replyTo.isNotEmpty)
                     Container(
                       margin: const EdgeInsets.only(bottom: 6),
                       padding: const EdgeInsets.symmetric(
@@ -1394,24 +1473,21 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                         vertical: 5,
                       ),
                       decoration: BoxDecoration(
-                        color: Colors.black.withOpacity(0.045),
+                        color: Colors.black.withValues(alpha: 0.045),
                         borderRadius: BorderRadius.circular(8),
                         border: Border(
                           left: BorderSide(color: p.accent, width: 3),
                         ),
                       ),
                       child: Text(
-                        msg.replyToText!,
+                        replyTo,
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: p.textMuted,
-                        ),
+                        style: TextStyle(fontSize: 12, color: p.textMuted),
                       ),
                     ),
                   Text(
-                    msg.text,
+                    text,
                     style: TextStyle(
                       fontSize: widget.settings.fontSize,
                       height: 1.35,
@@ -1423,18 +1499,15 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        msg.time,
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: p.textMuted,
-                        ),
+                        time,
+                        style: TextStyle(fontSize: 11, color: p.textMuted),
                       ),
-                      if (msg.isMe) ...[
+                      if (isMe) ...[
                         const SizedBox(width: 4),
                         Icon(
                           Icons.done_all_rounded,
                           size: 14,
-                          color: msg.isSeen ? p.accent : p.textMuted,
+                          color: p.accent,
                         ),
                       ],
                     ],
@@ -1442,11 +1515,11 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                 ],
               ),
             ),
-            if (msg.reaction != null)
+            if (reaction != null)
               Positioned(
                 bottom: 2,
-                right: msg.isMe ? 8 : null,
-                left: msg.isMe ? null : 8,
+                right: isMe ? 8 : null,
+                left: isMe ? null : 8,
                 child: Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 6,
@@ -1457,15 +1530,12 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                     borderRadius: BorderRadius.circular(12),
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.black.withOpacity(0.08),
+                        color: Colors.black.withValues(alpha: 0.08),
                         blurRadius: 4,
                       ),
                     ],
                   ),
-                  child: Text(
-                    msg.reaction!,
-                    style: const TextStyle(fontSize: 13),
-                  ),
+                  child: Text(reaction, style: const TextStyle(fontSize: 13)),
                 ),
               ),
           ],
@@ -1475,7 +1545,6 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   }
 }
 
-/// Smooth WhatsApp/Instagram-style swipe-right-to-reply wrapper
 class _SwipeToReplyBubble extends StatefulWidget {
   final Widget child;
   final Color accentColor;
@@ -1534,7 +1603,7 @@ class _SwipeToReplyBubbleState extends State<_SwipeToReplyBubble> {
                 child: Container(
                   padding: const EdgeInsets.all(7),
                   decoration: BoxDecoration(
-                    color: widget.accentColor.withOpacity(0.16),
+                    color: widget.accentColor.withValues(alpha: 0.16),
                     shape: BoxShape.circle,
                   ),
                   child: Icon(
