@@ -25,13 +25,11 @@ class QuickToolsApp extends StatefulWidget {
 class _QuickToolsAppState extends State<QuickToolsApp> {
   ThemeMode _themeMode = ThemeMode.light;
 
-  void _toggleTheme() {
+  void _toggleTheme(ThemeMode mode) {
     setState(() {
-      _themeMode =
-          _themeMode == ThemeMode.light ? ThemeMode.dark : ThemeMode.light;
+      _themeMode = mode;
     });
   }
-
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
