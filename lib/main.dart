@@ -15,8 +15,22 @@ Future<void> main() async {
   runApp(const QuickToolsApp());
 }
 
-class QuickToolsApp extends StatelessWidget {
+class QuickToolsApp extends StatefulWidget {
   const QuickToolsApp({super.key});
+
+  @override
+  State<QuickToolsApp> createState() => _QuickToolsAppState();
+}
+
+class _QuickToolsAppState extends State<QuickToolsApp> {
+  ThemeMode _themeMode = ThemeMode.light;
+
+  void _toggleTheme() {
+    setState(() {
+      _themeMode =
+          _themeMode == ThemeMode.light ? ThemeMode.dark : ThemeMode.light;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -24,7 +38,12 @@ class QuickToolsApp extends StatelessWidget {
       title: 'QuickTools',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
-      home: const SplashScreen(),
+      darkTheme: AppTheme.darkTheme,
+      themeMode: _themeMode,
+      home: SplashScreen(
+        themeMode: _themeMode,
+        onThemeChanged: _toggleTheme,
+      ),
     );
   }
 }
