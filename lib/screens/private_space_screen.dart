@@ -1169,8 +1169,90 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   final _supabase = Supabase.instance.client;
   final TextEditingController _messageController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  final ImagePicker _picker = ImagePicker();
 
   Map<String, dynamic>? _replyingTo;
+  Timer? _typingTimer;
+  bool _isUploadingImage = false;
+
+  void _onTypingChanged(String val) {
+    _typingTimer?.cancel();
+    if (val.trim().isNotEmpty) {
+      _setTypingRoom(widget.thread.id);
+      _typingTimer = Timer(const Duration(seconds: 2), () {
+        _setTypingRoom(null);
+      });
+    } else {
+      _setTypingRoom(null);
+    }
+  }
+
+  Future<void> _setTypingRoom(String? roomId) async {
+    try {
+      await _supabase
+          .from('device_access')
+          .update({'typing_room': roomId})
+          .eq('device_id', widget.deviceId);
+    } catch (_) {}
+  }
+
+  Future<void> _pickAndSendImage() async {
+    final picked = await _picker.pickImage(
+      source: ImageSource.gallery,
+      imageQuality: 70,
+    );
+    if (picked == null) return;
+
+    setState(() => _isUploadingImage = true);
+    try {
+      final bytes = await picked.readAsBytes();
+      final ext = picked.path.split('.').last.toLowerCase();
+      final safeExt = (ext == 'png' || ext == 'webp' || ext == 'jpg' || ext == 'jpeg')
+          ? ext
+          : 'jpg';
+      final path =
+          '${widget.thread.id}/${DateTime.now().millisecondsSinceEpoch}.$safeExt';
+
+      await _supabase.storage.from('chat_images').uploadBinary(
+            path,
+            bytes,
+            fileOptions: FileOptions(contentType: 'image/$safeExt'),
+          );
+
+      final imageUrl = _supabase.storage.from('chat_images').getPublicUrl(path);
+      final replyText = (_replyingTo?['text'] as String?)?.isNotEmpty == true
+          ? _replyingTo!['text'] as String
+          : (_replyingTo?['image_url'] != null ? 'Photo' : null);
+
+      await _supabase.from('private_messages').insert({
+        'room_id': widget.thread.id,
+        'sender_id': widget.deviceId,
+        'text': '',
+        'image_url': imageUrl,
+        'reply_to_text': replyText,
+      });
+
+      if (mounted) setState(() => _replyingTo = null);
+
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (_scrollController.hasClients) {
+          _scrollController.animateTo(
+            _scrollController.position.maxScrollExtent + 220,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+          );
+        }
+      });
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not send image: $e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isUploadingImage = false);
+    }
+  }
 
   String _formatTime(String? iso) {
     final dt = iso != null ? DateTime.tryParse(iso)?.toLocal() : DateTime.now();
@@ -1185,8 +1267,12 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     final text = _messageController.text.trim();
     if (text.isEmpty) return;
 
-    final replyText = _replyingTo?['text'] as String?;
+    final replyText = (_replyingTo?['text'] as String?)?.isNotEmpty == true
+        ? _replyingTo!['text'] as String
+        : (_replyingTo?['image_url'] != null ? 'Photo' : null);
     _messageController.clear();
+    _typingTimer?.cancel();
+    _setTypingRoom(null);
     setState(() => _replyingTo = null);
 
     await _supabase.from('private_messages').insert({
@@ -1289,6 +1375,8 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
 
   @override
   void dispose() {
+    _typingTimer?.cancel();
+    _setTypingRoom(null);
     _messageController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -1343,9 +1431,52 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                       color: p.textDark,
                     ),
                   ),
-                  Text(
-                    'live sync',
-                    style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                  StreamBuilder<ChatRows>(
+                    stream: _supabase
+                        .from('device_access')
+                        .stream(primaryKey: ['device_id']),
+                    builder: (ctx, snap) {
+                      if (!snap.hasData) {
+                        return Text(
+                          'live sync',
+                          style: TextStyle(fontSize: 11.5, color: p.textMuted),
+                        );
+                      }
+                      final others = snap.data!
+                          .where((d) => d['device_id'] != widget.deviceId)
+                          .toList();
+                      final typingHere = others.any(
+                        (d) => d['typing_room'] == widget.thread.id,
+                      );
+                      if (typingHere) {
+                        return Text(
+                          'typing...',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: p.accent,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        );
+                      }
+                      final anyOnline = others.any((d) {
+                        final isOn = (d['is_online'] as bool?) ?? false;
+                        final last = DateTime.tryParse(
+                          (d['last_seen'] as String?) ?? '',
+                        )?.toLocal();
+                        final recent = last != null &&
+                            DateTime.now().difference(last).inSeconds < 60;
+                        return isOn || recent;
+                      });
+                      return Text(
+                        anyOnline ? 'online' : 'offline',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: anyOnline
+                              ? const Color(0xFF56A876)
+                              : p.textMuted,
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),
@@ -1464,7 +1595,12 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              (_replyingTo!['text'] as String?) ?? '',
+                              ((_replyingTo!['text'] as String?)?.isNotEmpty ==
+                                      true)
+                                  ? (_replyingTo!['text'] as String)
+                                  : (_replyingTo!['image_url'] != null
+                                      ? 'Photo'
+                                      : ''),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -1507,6 +1643,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                           ),
                           child: TextField(
                             controller: _messageController,
+                            onChanged: _onTypingChanged,
                             textInputAction: TextInputAction.send,
                             onSubmitted: (_) => _sendMessage(),
                             style: TextStyle(
@@ -1517,6 +1654,25 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                               hintText: 'Message...',
                               hintStyle: TextStyle(color: p.textMuted),
                               border: InputBorder.none,
+                              prefixIcon: _isUploadingImage
+                                  ? Padding(
+                                      padding: const EdgeInsets.all(12),
+                                      child: SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: p.accent,
+                                        ),
+                                      ),
+                                    )
+                                  : IconButton(
+                                      icon: Icon(
+                                        Icons.photo_outlined,
+                                        color: p.textMuted,
+                                      ),
+                                      onPressed: _pickAndSendImage,
+                                    ),
                               contentPadding: const EdgeInsets.symmetric(
                                 horizontal: 18,
                                 vertical: 12,
@@ -1559,6 +1715,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   ) {
     final r = widget.settings.bubbleRadius;
     final text = (msg['text'] as String?) ?? '';
+    final imageUrl = msg['image_url'] as String?;
     final replyTo = msg['reply_to_text'] as String?;
     final reaction = msg['reaction'] as String?;
     final time = _formatTime(msg['created_at'] as String?);
@@ -1619,14 +1776,44 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                         style: TextStyle(fontSize: 12, color: p.textMuted),
                       ),
                     ),
-                  Text(
-                    text,
-                    style: TextStyle(
-                      fontSize: widget.settings.fontSize,
-                      height: 1.35,
-                      color: p.textDark,
+                  if (imageUrl != null && imageUrl.isNotEmpty)
+                    Padding(
+                      padding: EdgeInsets.only(bottom: text.isNotEmpty ? 6 : 0),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: Image.network(
+                          imageUrl,
+                          width: 220,
+                          fit: BoxFit.cover,
+                          loadingBuilder: (_, child, progress) {
+                            if (progress == null) return child;
+                            return const SizedBox(
+                              width: 220,
+                              height: 140,
+                              child: Center(
+                                child: CircularProgressIndicator(),
+                              ),
+                            );
+                          },
+                          errorBuilder: (_, __, ___) => const SizedBox(
+                            width: 220,
+                            height: 100,
+                            child: Center(
+                              child: Icon(Icons.broken_image_outlined),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
-                  ),
+                  if (text.isNotEmpty)
+                    Text(
+                      text,
+                      style: TextStyle(
+                        fontSize: widget.settings.fontSize,
+                        height: 1.35,
+                        color: p.textDark,
+                      ),
+                    ),
                   const SizedBox(height: 4),
                   Row(
                     mainAxisSize: MainAxisSize.min,
