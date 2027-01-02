@@ -89,6 +89,14 @@ const List<_ChatThemePalette> _kThemes = [
   ),
 ];
 
+const List<Color> _kAvatarPalette = [
+  Color(0xFFD8E8DF),
+  Color(0xFFE3DCF2),
+  Color(0xFFF2E2CE),
+  Color(0xFFD6E6F2),
+  Color(0xFFF2D7D9),
+];
+
 class _UiSettings {
   int themeIndex = 0;
   double fontSize = 15.0;
@@ -103,8 +111,6 @@ class _ChatThread {
   String name;
   String initial;
   final Color avatarColor;
-  final bool isOnline;
-  String lastSeenText;
   String? wallpaperPath;
 
   _ChatThread({
@@ -112,8 +118,7 @@ class _ChatThread {
     required this.name,
     required this.initial,
     required this.avatarColor,
-    this.isOnline = true,
-    this.lastSeenText = 'last seen today',
+    this.wallpaperPath,
   });
 }
 
@@ -129,11 +134,47 @@ Future<String> _getOrCreateDeviceId() async {
   return id;
 }
 
+bool _isDeviceOnline(Map<String, dynamic> d) {
+  final isOn = (d['is_online'] as bool?) ?? false;
+  if (!isOn) return false;
+  final iso = d['last_seen'] as String?;
+  if (iso == null) return true;
+  final dt = DateTime.tryParse(iso)?.toLocal();
+  if (dt == null) return true;
+  return DateTime.now().difference(dt).inSeconds < 70;
+}
+
+String _formatLastSeen(String? iso, bool isOnline) {
+  if (isOnline) return 'online';
+  if (iso == null) return 'offline';
+  final dt = DateTime.tryParse(iso)?.toLocal();
+  if (dt == null) return 'offline';
+  final diff = DateTime.now().difference(dt);
+  if (diff.inSeconds < 60) return 'last seen just now';
+  if (diff.inMinutes < 60) return 'last seen ${diff.inMinutes}m ago';
+  final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+  final minute = dt.minute.toString().padLeft(2, '0');
+  final period = dt.hour >= 12 ? 'PM' : 'AM';
+  if (diff.inHours < 24) return 'last seen at $hour:$minute $period';
+  return 'last seen ${dt.day}/${dt.month} $hour:$minute $period';
+}
+
+String _formatShortTime(String? iso) {
+  if (iso == null) return '';
+  final dt = DateTime.tryParse(iso)?.toLocal();
+  if (dt == null) return '';
+  final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
+  final minute = dt.minute.toString().padLeft(2, '0');
+  final period = dt.hour >= 12 ? 'PM' : 'AM';
+  return '$hour:$minute $period';
+}
+
 void _showCustomizeSheet(
   BuildContext context,
   _UiSettings settings,
   VoidCallback onChanged, {
   _ChatThread? activeThread,
+  Future<void> Function()? onClearChat,
 }) {
   final titleController = TextEditingController(
     text: activeThread != null ? activeThread.name : settings.headerTitle,
@@ -437,6 +478,64 @@ void _showCustomizeSheet(
                     ),
                   ],
                 ),
+                if (activeThread != null && onClearChat != null) ...[
+                  const SizedBox(height: 20),
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: () async {
+                        final confirm = await showDialog<bool>(
+                          context: ctx,
+                          builder: (dCtx) => AlertDialog(
+                            backgroundColor: p.appBar,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(20),
+                            ),
+                            title: Text(
+                              'Clear all messages?',
+                              style: TextStyle(color: p.textDark),
+                            ),
+                            content: Text(
+                              'This deletes every message in "${activeThread.name}" for both phones.',
+                              style: TextStyle(color: p.textMuted),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(dCtx, false),
+                                child: Text(
+                                  'Cancel',
+                                  style: TextStyle(color: p.textMuted),
+                                ),
+                              ),
+                              ElevatedButton(
+                                onPressed: () => Navigator.pop(dCtx, true),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFFC85A53),
+                                  foregroundColor: Colors.white,
+                                ),
+                                child: const Text('Clear'),
+                              ),
+                            ],
+                          ),
+                        );
+                        if (confirm == true) {
+                          if (ctx.mounted) Navigator.pop(ctx);
+                          await onClearChat();
+                        }
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: const Color(0xFFC85A53),
+                        side: const BorderSide(color: Color(0xFFC85A53)),
+                        padding: const EdgeInsets.symmetric(vertical: 11),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                      icon: const Icon(Icons.delete_sweep_outlined, size: 18),
+                      label: const Text('Clear Chat Messages'),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
@@ -482,7 +581,8 @@ class PrivateSpaceScreen extends StatefulWidget {
   State<PrivateSpaceScreen> createState() => _PrivateSpaceScreenState();
 }
 
-class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
+class _PrivateSpaceScreenState extends State<PrivateSpaceScreen>
+    with WidgetsBindingObserver {
   final _supabase = Supabase.instance.client;
   final _UiSettings _settings = _UiSettings();
   final TextEditingController _searchController = TextEditingController();
@@ -490,7 +590,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
 
   String? _deviceId;
   bool _checkingAccess = true;
-  String _accessStatus = 'pending'; // 'approved', 'pending', 'blocked'
+  String _accessStatus = 'pending'; // 'approved', 'pending', 'blocked', 'error'
   bool _isAdmin = false;
   String? _allowedRoom;
   Timer? _heartbeatTimer;
@@ -501,24 +601,32 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       name: 'Tannu',
       initial: 'T',
       avatarColor: const Color(0xFFF2D7D9),
-      isOnline: true,
-      lastSeenText: 'live sync',
     ),
     _ChatThread(
       id: 'friend_1',
       name: 'Friend 1',
       initial: 'F',
       avatarColor: const Color(0xFFD8E8DF),
-      isOnline: false,
-      lastSeenText: 'live sync',
     ),
   ];
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadLocalState();
     _verifyDeviceAccess();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _updatePresence(true);
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _updatePresence(false);
+    }
   }
 
   Future<void> _saveLocalState() async {
@@ -528,13 +636,15 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
     await prefs.setDouble('qt_bubble_radius', _settings.bubbleRadius);
     await prefs.setString('qt_header_title', _settings.headerTitle);
 
-    final serialized = _threads.map((t) => {
-          'id': t.id,
-          'name': t.name,
-          'initial': t.initial,
-          'color': t.avatarColor.toARGB32(),
-          'wallpaper': t.wallpaperPath,
-        }).toList();
+    final serialized = _threads
+        .map((t) => {
+              'id': t.id,
+              'name': t.name,
+              'initial': t.initial,
+              'color': t.avatarColor.toARGB32(),
+              'wallpaper': t.wallpaperPath,
+            })
+        .toList();
     await prefs.setString('qt_threads_json', jsonEncode(serialized));
   }
 
@@ -552,19 +662,69 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         ..clear()
         ..addAll(decoded.map((item) {
           final m = item as Map<String, dynamic>;
-          final t = _ChatThread(
+          return _ChatThread(
             id: m['id'] as String,
             name: m['name'] as String,
             initial: m['initial'] as String,
             avatarColor: Color(m['color'] as int),
-            isOnline: false,
-            lastSeenText: 'offline',
+            wallpaperPath: m['wallpaper'] as String?,
           );
-          t.wallpaperPath = m['wallpaper'] as String?;
-          return t;
         }));
     }
     if (mounted) setState(() {});
+  }
+
+  _ChatThread _ensureThreadForRoom(String roomId, String displayName) {
+    final existingIndex = _threads.indexWhere((t) => t.id == roomId);
+    if (existingIndex != -1) {
+      return _threads[existingIndex];
+    }
+    final cleanName = displayName.trim().isEmpty ? roomId : displayName.trim();
+    final thread = _ChatThread(
+      id: roomId,
+      name: cleanName,
+      initial: cleanName[0].toUpperCase(),
+      avatarColor: _kAvatarPalette[_threads.length % _kAvatarPalette.length],
+    );
+    setState(() {
+      _threads.add(thread);
+    });
+    _saveLocalState();
+    return thread;
+  }
+
+  Future<void> _syncApprovedRoomsForAdmin() async {
+    if (!_isAdmin) return;
+    try {
+      final rows = await _supabase
+          .from('device_access')
+          .select('label, allowed_room, status')
+          .eq('status', 'approved');
+      var added = false;
+      for (final r in rows) {
+        final roomId = r['allowed_room'] as String?;
+        if (roomId == null || roomId.isEmpty) continue;
+        final exists = _threads.any((t) => t.id == roomId);
+        if (!exists) {
+          final label = (r['label'] as String?)?.trim();
+          final name = (label != null && label.isNotEmpty) ? label : roomId;
+          _threads.add(
+            _ChatThread(
+              id: roomId,
+              name: name,
+              initial: name[0].toUpperCase(),
+              avatarColor:
+                  _kAvatarPalette[_threads.length % _kAvatarPalette.length],
+            ),
+          );
+          added = true;
+        }
+      }
+      if (added) {
+        if (mounted) setState(() {});
+        await _saveLocalState();
+      }
+    } catch (_) {}
   }
 
   void _startHeartbeat() {
@@ -584,20 +744,6 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
         'last_seen': DateTime.now().toUtc().toIso8601String(),
       }).eq('device_id', _deviceId!);
     } catch (_) {}
-  }
-
-  String _formatLastSeen(String? iso, bool isOnline) {
-    if (isOnline) return 'online';
-    if (iso == null) return 'last seen recently';
-    final dt = DateTime.tryParse(iso)?.toLocal();
-    if (dt == null) return 'last seen recently';
-    final diff = DateTime.now().difference(dt);
-    if (diff.inSeconds < 60) return 'online';
-    if (diff.inMinutes < 60) return 'last seen ${diff.inMinutes}m ago';
-    final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-    final minute = dt.minute.toString().padLeft(2, '0');
-    final period = dt.hour >= 12 ? 'PM' : 'AM';
-    return 'last seen at $hour:$minute $period';
   }
 
   Future<void> _verifyDeviceAccess() async {
@@ -620,6 +766,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
           _checkingAccess = false;
         });
         _startHeartbeat();
+        if (_isAdmin) _syncApprovedRoomsForAdmin();
         return;
       }
 
@@ -654,6 +801,101 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
     }
   }
 
+  Future<void> _showApproveDeviceDialog(Map<String, dynamic> device) async {
+    final p = _settings.palette;
+    final dId = device['device_id'] as String;
+    final currentLabel = (device['label'] as String?) ?? 'New Phone';
+    final defaultRoom = (device['allowed_room'] as String?) ??
+        'room_${dId.length > 10 ? dId.substring(dId.length - 10) : dId}';
+
+    final labelCtrl = TextEditingController(text: currentLabel);
+    final roomCtrl = TextEditingController(text: defaultRoom);
+
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: p.appBar,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: Text(
+          'Approve & Assign Room',
+          style: TextStyle(color: p.textDark, fontWeight: FontWeight.w600),
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: labelCtrl,
+              textCapitalization: TextCapitalization.words,
+              style: TextStyle(color: p.textDark),
+              decoration: InputDecoration(
+                labelText: 'Name / Label',
+                labelStyle: TextStyle(color: p.textMuted),
+                filled: true,
+                fillColor: p.bg,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: roomCtrl,
+              style: TextStyle(color: p.textDark),
+              decoration: InputDecoration(
+                labelText: 'Private Room ID',
+                hintText: 'e.g. tannu or room_1234',
+                labelStyle: TextStyle(color: p.textMuted),
+                hintStyle: TextStyle(color: p.textMuted),
+                filled: true,
+                fillColor: p.bg,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  borderSide: BorderSide.none,
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: Text('Cancel', style: TextStyle(color: p.textMuted)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: p.accent,
+              foregroundColor: Colors.white,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            child: const Text('Approve'),
+          ),
+        ],
+      ),
+    );
+
+    if (approved != true) return;
+
+    final finalLabel =
+        labelCtrl.text.trim().isEmpty ? currentLabel : labelCtrl.text.trim();
+    final finalRoom = roomCtrl.text
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), '_');
+    final safeRoom = finalRoom.isEmpty ? defaultRoom : finalRoom;
+
+    await _supabase.from('device_access').update({
+      'status': 'approved',
+      'label': finalLabel,
+      'allowed_room': safeRoom,
+    }).eq('device_id', dId);
+
+    _ensureThreadForRoom(safeRoom, finalLabel);
+  }
+
   void _openAdminSheet() {
     final p = _settings.palette;
     showModalBottomSheet(
@@ -665,7 +907,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       ),
       builder: (ctx) => DraggableScrollableSheet(
         expand: false,
-        initialChildSize: 0.55,
+        initialChildSize: 0.58,
         minChildSize: 0.35,
         maxChildSize: 0.85,
         builder: (ctx, scrollCtrl) => Column(
@@ -716,7 +958,8 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                       final status = (d['status'] as String?) ?? 'pending';
                       final isMe = dId == _deviceId;
                       final label = (d['label'] as String?) ?? 'Device';
-                      final online = (d['is_online'] as bool?) ?? false;
+                      final room = d['allowed_room'] as String?;
+                      final online = _isDeviceOnline(d);
                       final seenText =
                           _formatLastSeen(d['last_seen'] as String?, online);
                       return ListTile(
@@ -728,15 +971,33 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                           ),
                         ),
                         subtitle: Text(
-                          '${dId.substring(0, dId.length > 16 ? 16 : dId.length)}... • $status • $seenText',
+                          '${room != null && room.isNotEmpty ? 'room: $room • ' : ''}$status • $seenText',
                           style: TextStyle(color: p.textMuted, fontSize: 12),
                         ),
                         trailing: isMe
-                            ? const Icon(Icons.verified_user,
-                                color: Color(0xFF56A876))
+                            ? const Icon(
+                                Icons.verified_user,
+                                color: Color(0xFF56A876),
+                              )
                             : Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
+                                  if (status == 'approved' &&
+                                      room != null &&
+                                      room.isNotEmpty)
+                                    IconButton(
+                                      tooltip: 'Open Chat',
+                                      icon: Icon(
+                                        Icons.chat_bubble_outline_rounded,
+                                        color: p.accent,
+                                      ),
+                                      onPressed: () {
+                                        final thread =
+                                            _ensureThreadForRoom(room, label);
+                                        Navigator.pop(ctx);
+                                        _openChatRoom(thread);
+                                      },
+                                    ),
                                   if (status != 'approved')
                                     IconButton(
                                       tooltip: 'Approve',
@@ -744,18 +1005,8 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                                         Icons.check_circle_outline,
                                         color: Color(0xFF56A876),
                                       ),
-                                      onPressed: () async {
-                                        final roomId =
-                                            'room_${dId.length > 10 ? dId.substring(dId.length - 10) : dId}';
-                                        await _supabase
-                                            .from('device_access')
-                                            .update({
-                                              'status': 'approved',
-                                              'allowed_room':
-                                                  d['allowed_room'] ?? roomId,
-                                            })
-                                            .eq('device_id', dId);
-                                      },
+                                      onPressed: () =>
+                                          _showApproveDeviceDialog(d),
                                     ),
                                   if (status != 'blocked')
                                     IconButton(
@@ -785,6 +1036,24 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
     );
   }
 
+  Future<void> _openChatRoom(_ChatThread thread) async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => _ChatRoomScreen(
+          thread: thread,
+          deviceId: _deviceId!,
+          isAdmin: _isAdmin,
+          settings: _settings,
+          onThemeChanged: () {
+            setState(() {});
+            _saveLocalState();
+          },
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
   void _openNotesPanic() {
     Navigator.of(context).pushReplacement(
       MaterialPageRoute(builder: (_) => const NotesScreen()),
@@ -798,13 +1067,6 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
   void _showAddChatDialog() {
     final p = _settings.palette;
     final nameController = TextEditingController();
-    final palette = [
-      const Color(0xFFD8E8DF),
-      const Color(0xFFE3DCF2),
-      const Color(0xFFF2E2CE),
-      const Color(0xFFD6E6F2),
-      const Color(0xFFF2D7D9),
-    ];
 
     showDialog(
       context: context,
@@ -841,19 +1103,7 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
               final name = nameController.text.trim();
               if (name.isEmpty) return;
               final roomId = name.toLowerCase().replaceAll(RegExp(r'\s+'), '_');
-              setState(() {
-                _threads.add(
-                  _ChatThread(
-                    id: roomId,
-                    name: name,
-                    initial: name[0].toUpperCase(),
-                    avatarColor: palette[_threads.length % palette.length],
-                    isOnline: false,
-                    lastSeenText: 'live sync',
-                  ),
-                );
-              });
-              _saveLocalState();
+              _ensureThreadForRoom(roomId, name);
               Navigator.pop(ctx);
             },
             style: ElevatedButton.styleFrom(
@@ -870,8 +1120,67 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
     );
   }
 
+  void _showThreadOptions(_ChatThread thread) {
+    if (!_isAdmin) return;
+    final p = _settings.palette;
+    showModalBottomSheet(
+      context: context,
+      backgroundColor: p.appBar,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: Icon(Icons.edit_outlined, color: p.accent),
+                title: Text(
+                  'Customize "${thread.name}"',
+                  style: TextStyle(color: p.textDark),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  _showCustomizeSheet(
+                    context,
+                    _settings,
+                    () {
+                      setState(() {});
+                      _saveLocalState();
+                    },
+                    activeThread: thread,
+                  );
+                },
+              ),
+              ListTile(
+                leading: const Icon(
+                  Icons.delete_outline_rounded,
+                  color: Color(0xFFC85A53),
+                ),
+                title: const Text(
+                  'Remove from list',
+                  style: TextStyle(color: Color(0xFFC85A53)),
+                ),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  setState(() {
+                    _threads.removeWhere((t) => t.id == thread.id);
+                  });
+                  _saveLocalState();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _heartbeatTimer?.cancel();
     _updatePresence(false);
     _searchController.dispose();
@@ -968,8 +1277,6 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             name: 'Admin',
             initial: 'A',
             avatarColor: const Color(0xFFD8E8DF),
-            isOnline: true,
-            lastSeenText: 'live sync',
           ),
         );
       }
@@ -981,6 +1288,17 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
       if (_isAdmin) return matchesSearch;
       return matchesSearch && t.id == _allowedRoom;
     }).toList();
+
+    final messagesStream = (!_isAdmin && _allowedRoom != null)
+        ? _supabase
+            .from('private_messages')
+            .stream(primaryKey: ['id'])
+            .eq('room_id', _allowedRoom!)
+            .order('created_at', ascending: true)
+        : _supabase
+            .from('private_messages')
+            .stream(primaryKey: ['id'])
+            .order('created_at', ascending: true);
 
     return Theme(
       data: ThemeData(
@@ -1011,8 +1329,10 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
             if (_isAdmin)
               IconButton(
                 tooltip: 'Device Approvals',
-                icon: Icon(Icons.admin_panel_settings_outlined,
-                    color: p.textDark),
+                icon: Icon(
+                  Icons.admin_panel_settings_outlined,
+                  color: p.textDark,
+                ),
                 onPressed: _openAdminSheet,
               ),
             IconButton(
@@ -1069,64 +1389,191 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
                         style: TextStyle(color: p.textMuted),
                       ),
                     )
-                  : ListView.separated(
-                      padding: const EdgeInsets.symmetric(vertical: 6),
-                      itemCount: filtered.length,
-                      separatorBuilder: (_, __) => Divider(
-                        height: 1,
-                        indent: 76,
-                        endIndent: 16,
-                        color: p.textMuted.withValues(alpha: 0.16),
-                      ),
-                      itemBuilder: (context, index) {
-                        final thread = filtered[index];
-                        return ListTile(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 4,
-                          ),
-                          leading: CircleAvatar(
-                            radius: 25,
-                            backgroundColor: thread.avatarColor,
-                            child: Text(
-                              thread.initial,
-                              style: const TextStyle(
-                                fontSize: 18,
-                                fontWeight: FontWeight.w600,
-                                color: Color(0xFF2B2D2F),
+                  : StreamBuilder<ChatRows>(
+                      stream: _supabase
+                          .from('device_access')
+                          .stream(primaryKey: ['device_id']),
+                      builder: (context, devSnap) {
+                        final allDevices = devSnap.data ?? [];
+                        return StreamBuilder<ChatRows>(
+                          stream: messagesStream,
+                          builder: (context, msgSnap) {
+                            final allMsgs = msgSnap.data ?? [];
+                            return ListView.separated(
+                              padding: const EdgeInsets.symmetric(vertical: 6),
+                              itemCount: filtered.length,
+                              separatorBuilder: (_, __) => Divider(
+                                height: 1,
+                                indent: 76,
+                                endIndent: 16,
+                                color: p.textMuted.withValues(alpha: 0.16),
                               ),
-                            ),
-                          ),
-                          title: Text(
-                            thread.name,
-                            style: TextStyle(
-                              fontWeight: FontWeight.w600,
-                              fontSize: 15.5,
-                              color: p.textDark,
-                            ),
-                          ),
-                          subtitle: Text(
-                            'Tap to open live chat',
-                            style: TextStyle(
-                              color: p.textMuted,
-                              fontSize: 13.5,
-                            ),
-                          ),
-                          onTap: () async {
-                            await Navigator.of(context).push(
-                              MaterialPageRoute(
-                                builder: (_) => _ChatRoomScreen(
-                                  thread: thread,
-                                  deviceId: _deviceId!,
-                                  settings: _settings,
-                                  onThemeChanged: () {
-                                    setState(() {});
-                                    _saveLocalState();
-                                  },
-                                ),
-                              ),
+                              itemBuilder: (context, index) {
+                                final thread = filtered[index];
+                                final roomMsgs = allMsgs
+                                    .where((m) => m['room_id'] == thread.id)
+                                    .toList();
+                                final lastMsg = roomMsgs.isNotEmpty
+                                    ? roomMsgs.last
+                                    : null;
+                                final unreadCount = roomMsgs
+                                    .where((m) =>
+                                        m['sender_id'] != _deviceId &&
+                                        (m['is_read'] as bool?) != true)
+                                    .length;
+
+                                final otherDevices = allDevices
+                                    .where((d) => d['device_id'] != _deviceId)
+                                    .toList();
+                                final roomDevices = _isAdmin
+                                    ? otherDevices
+                                        .where((d) =>
+                                            d['allowed_room'] == thread.id)
+                                        .toList()
+                                    : otherDevices
+                                        .where(
+                                            (d) => (d['is_admin'] as bool?) == true)
+                                        .toList();
+
+                                final isTypingHere = otherDevices.any(
+                                  (d) => d['typing_room'] == thread.id,
+                                );
+                                final isOnlineHere =
+                                    roomDevices.any(_isDeviceOnline);
+
+                                String subtitleText = 'Tap to open live chat';
+                                if (isTypingHere) {
+                                  subtitleText = 'typing...';
+                                } else if (lastMsg != null) {
+                                  final txt =
+                                      (lastMsg['text'] as String?) ?? '';
+                                  final hasImg =
+                                      (lastMsg['image_url'] as String?)
+                                              ?.isNotEmpty ==
+                                          true;
+                                  final body = txt.isNotEmpty
+                                      ? txt
+                                      : (hasImg ? '📷 Photo' : 'Message');
+                                  final prefix =
+                                      lastMsg['sender_id'] == _deviceId
+                                          ? 'You: '
+                                          : '';
+                                  subtitleText = '$prefix$body';
+                                }
+
+                                final timeText = lastMsg != null
+                                    ? _formatShortTime(
+                                        lastMsg['created_at'] as String?)
+                                    : '';
+
+                                return ListTile(
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    horizontal: 16,
+                                    vertical: 4,
+                                  ),
+                                  onLongPress: () => _showThreadOptions(thread),
+                                  leading: Stack(
+                                    children: [
+                                      CircleAvatar(
+                                        radius: 25,
+                                        backgroundColor: thread.avatarColor,
+                                        child: Text(
+                                          thread.initial,
+                                          style: const TextStyle(
+                                            fontSize: 18,
+                                            fontWeight: FontWeight.w600,
+                                            color: Color(0xFF2B2D2F),
+                                          ),
+                                        ),
+                                      ),
+                                      if (isOnlineHere)
+                                        Positioned(
+                                          right: 1,
+                                          bottom: 1,
+                                          child: Container(
+                                            width: 13,
+                                            height: 13,
+                                            decoration: BoxDecoration(
+                                              color: const Color(0xFF56A876),
+                                              shape: BoxShape.circle,
+                                              border: Border.all(
+                                                color: p.bg,
+                                                width: 2,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                    ],
+                                  ),
+                                  title: Text(
+                                    thread.name,
+                                    style: TextStyle(
+                                      fontWeight: FontWeight.w600,
+                                      fontSize: 15.5,
+                                      color: p.textDark,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    subtitleText,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: isTypingHere
+                                          ? p.accent
+                                          : p.textMuted,
+                                      fontWeight: isTypingHere
+                                          ? FontWeight.w600
+                                          : FontWeight.normal,
+                                      fontSize: 13.5,
+                                    ),
+                                  ),
+                                  trailing: Column(
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    crossAxisAlignment: CrossAxisAlignment.end,
+                                    children: [
+                                      if (timeText.isNotEmpty)
+                                        Text(
+                                          timeText,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: unreadCount > 0
+                                                ? p.accent
+                                                : p.textMuted,
+                                            fontWeight: unreadCount > 0
+                                                ? FontWeight.w600
+                                                : FontWeight.normal,
+                                          ),
+                                        ),
+                                      if (unreadCount > 0) ...[
+                                        const SizedBox(height: 5),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: p.accent,
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                          ),
+                                          child: Text(
+                                            unreadCount > 99
+                                                ? '99+'
+                                                : '$unreadCount',
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                  onTap: () => _openChatRoom(thread),
+                                );
+                              },
                             );
-                            setState(() {});
                           },
                         );
                       },
@@ -1151,12 +1598,14 @@ class _PrivateSpaceScreenState extends State<PrivateSpaceScreen> {
 class _ChatRoomScreen extends StatefulWidget {
   final _ChatThread thread;
   final String deviceId;
+  final bool isAdmin;
   final _UiSettings settings;
   final VoidCallback onThemeChanged;
 
   const _ChatRoomScreen({
     required this.thread,
     required this.deviceId,
+    required this.isAdmin,
     required this.settings,
     required this.onThemeChanged,
   });
@@ -1168,12 +1617,17 @@ class _ChatRoomScreen extends StatefulWidget {
 class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   final _supabase = Supabase.instance.client;
   final TextEditingController _messageController = TextEditingController();
+  final TextEditingController _chatSearchController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
   final ImagePicker _picker = ImagePicker();
 
   Map<String, dynamic>? _replyingTo;
   Timer? _typingTimer;
   bool _isUploadingImage = false;
+  bool _isSearching = false;
+  String _chatSearchQuery = '';
+  int _lastRenderedCount = 0;
+  final Set<String> _markedReadIds = {};
 
   void _onTypingChanged(String val) {
     _typingTimer?.cancel();
@@ -1196,6 +1650,43 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     } catch (_) {}
   }
 
+  Future<void> _markUnreadAsRead(ChatRows messages) async {
+    final unread = messages
+        .where((m) =>
+            m['sender_id'] != widget.deviceId &&
+            (m['is_read'] as bool?) != true &&
+            !_markedReadIds.contains(m['id'] as String))
+        .toList();
+
+    if (unread.isEmpty) return;
+    for (final m in unread) {
+      _markedReadIds.add(m['id'] as String);
+    }
+
+    try {
+      await _supabase
+          .from('private_messages')
+          .update({'is_read': true})
+          .eq('room_id', widget.thread.id)
+          .neq('sender_id', widget.deviceId);
+    } catch (_) {}
+  }
+
+  Future<void> _clearRoomMessages() async {
+    try {
+      await _supabase
+          .from('private_messages')
+          .delete()
+          .eq('room_id', widget.thread.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not clear chat: $e')),
+        );
+      }
+    }
+  }
+
   Future<void> _pickAndSendImage() async {
     final picked = await _picker.pickImage(
       source: ImageSource.gallery,
@@ -1207,9 +1698,10 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     try {
       final bytes = await picked.readAsBytes();
       final ext = picked.path.split('.').last.toLowerCase();
-      final safeExt = (ext == 'png' || ext == 'webp' || ext == 'jpg' || ext == 'jpeg')
-          ? ext
-          : 'jpg';
+      final safeExt =
+          (ext == 'png' || ext == 'webp' || ext == 'jpg' || ext == 'jpeg')
+              ? ext
+              : 'jpg';
       final path =
           '${widget.thread.id}/${DateTime.now().millisecondsSinceEpoch}.$safeExt';
 
@@ -1233,16 +1725,6 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
       });
 
       if (mounted) setState(() => _replyingTo = null);
-
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (_scrollController.hasClients) {
-          _scrollController.animateTo(
-            _scrollController.position.maxScrollExtent + 220,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOut,
-          );
-        }
-      });
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -1254,13 +1736,20 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     }
   }
 
-  String _formatTime(String? iso) {
-    final dt = iso != null ? DateTime.tryParse(iso)?.toLocal() : DateTime.now();
-    if (dt == null) return '';
-    final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-    final minute = dt.minute.toString().padLeft(2, '0');
-    final period = dt.hour >= 12 ? 'PM' : 'AM';
-    return '$hour:$minute $period';
+  void _scrollToBottom({bool jump = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scrollController.hasClients) return;
+      final target = _scrollController.position.maxScrollExtent + 120;
+      if (jump) {
+        _scrollController.jumpTo(_scrollController.position.maxScrollExtent);
+      } else {
+        _scrollController.animateTo(
+          target,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOut,
+        );
+      }
+    });
   }
 
   Future<void> _sendMessage() async {
@@ -1281,16 +1770,6 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
       'text': text,
       'reply_to_text': replyText,
     });
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollController.hasClients) {
-        _scrollController.animateTo(
-          _scrollController.position.maxScrollExtent + 80,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-        );
-      }
-    });
   }
 
   Future<void> _deleteMessage(String id) async {
@@ -1306,6 +1785,7 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
   void _showMessageActions(Map<String, dynamic> msg, bool isMe) {
     final p = widget.settings.palette;
     final id = msg['id'] as String;
+    final text = (msg['text'] as String?) ?? '';
     final currentReaction = msg['reaction'] as String?;
     final reactions = ['❤️', '😊', '👍', '✨', '😂'];
 
@@ -1352,6 +1832,21 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                   setState(() => _replyingTo = msg);
                 },
               ),
+              if (text.isNotEmpty)
+                ListTile(
+                  leading: Icon(Icons.copy_rounded, color: p.textDark),
+                  title: Text('Copy text', style: TextStyle(color: p.textDark)),
+                  onTap: () {
+                    Clipboard.setData(ClipboardData(text: text));
+                    Navigator.pop(ctx);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(
+                        content: Text('Copied to clipboard'),
+                        duration: Duration(seconds: 1),
+                      ),
+                    );
+                  },
+                ),
               ListTile(
                 leading: const Icon(
                   Icons.delete_outline_rounded,
@@ -1373,11 +1868,81 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     );
   }
 
+  Widget _buildPresenceSubtitle(_ChatThemePalette p) {
+    return StreamBuilder<ChatRows>(
+      stream: _supabase.from('device_access').stream(primaryKey: ['device_id']),
+      builder: (ctx, snap) {
+        if (!snap.hasData) {
+          return Text(
+            'live sync',
+            style: TextStyle(fontSize: 11.5, color: p.textMuted),
+          );
+        }
+        final others =
+            snap.data!.where((d) => d['device_id'] != widget.deviceId).toList();
+
+        List<Map<String, dynamic>> targets;
+        if (widget.isAdmin) {
+          final roomMatches =
+              others.where((d) => d['allowed_room'] == widget.thread.id).toList();
+          targets = roomMatches.isNotEmpty ? roomMatches : others;
+        } else {
+          final admins =
+              others.where((d) => (d['is_admin'] as bool?) == true).toList();
+          targets = admins.isNotEmpty ? admins : others;
+        }
+
+        final typingHere = targets.any(
+          (d) => d['typing_room'] == widget.thread.id,
+        );
+        if (typingHere) {
+          return Text(
+            'typing...',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: p.accent,
+              fontWeight: FontWeight.w600,
+            ),
+          );
+        }
+
+        final anyOnline = targets.any(_isDeviceOnline);
+        if (anyOnline) {
+          return const Text(
+            'online',
+            style: TextStyle(
+              fontSize: 11.5,
+              color: Color(0xFF56A876),
+              fontWeight: FontWeight.w500,
+            ),
+          );
+        }
+
+        String? latestIso;
+        DateTime? latestDt;
+        for (final d in targets) {
+          final iso = d['last_seen'] as String?;
+          final dt = iso != null ? DateTime.tryParse(iso) : null;
+          if (dt != null && (latestDt == null || dt.isAfter(latestDt))) {
+            latestDt = dt;
+            latestIso = iso;
+          }
+        }
+
+        return Text(
+          _formatLastSeen(latestIso, false),
+          style: TextStyle(fontSize: 11.5, color: p.textMuted),
+        );
+      },
+    );
+  }
+
   @override
   void dispose() {
     _typingTimer?.cancel();
     _setTypingRoom(null);
     _messageController.dispose();
+    _chatSearchController.dispose();
     _scrollController.dispose();
     super.dispose();
   }
@@ -1405,108 +1970,96 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
           elevation: 0.5,
           titleSpacing: 0,
           iconTheme: IconThemeData(color: p.textDark),
-          title: Row(
-            children: [
-              CircleAvatar(
-                radius: 18,
-                backgroundColor: widget.thread.avatarColor,
-                child: Text(
-                  widget.thread.initial,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w600,
-                    color: Color(0xFF2B2D2F),
+          title: _isSearching
+              ? TextField(
+                  controller: _chatSearchController,
+                  autofocus: true,
+                  style: TextStyle(color: p.textDark, fontSize: 15),
+                  onChanged: (v) => setState(() => _chatSearchQuery = v.trim()),
+                  decoration: InputDecoration(
+                    hintText: 'Search in chat...',
+                    hintStyle: TextStyle(color: p.textMuted),
+                    border: InputBorder.none,
                   ),
+                )
+              : Row(
+                  children: [
+                    CircleAvatar(
+                      radius: 18,
+                      backgroundColor: widget.thread.avatarColor,
+                      child: Text(
+                        widget.thread.initial,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF2B2D2F),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            widget.thread.name,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w600,
+                              color: p.textDark,
+                            ),
+                          ),
+                          _buildPresenceSubtitle(p),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ),
-              const SizedBox(width: 10),
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    widget.thread.name,
-                    style: TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w600,
-                      color: p.textDark,
+          actions: _isSearching
+              ? [
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: p.textDark),
+                    onPressed: () {
+                      setState(() {
+                        _isSearching = false;
+                        _chatSearchQuery = '';
+                        _chatSearchController.clear();
+                      });
+                    },
+                  ),
+                ]
+              : [
+                  IconButton(
+                    tooltip: 'Search messages',
+                    icon: Icon(Icons.search_rounded, color: p.textDark),
+                    onPressed: () => setState(() => _isSearching = true),
+                  ),
+                  IconButton(
+                    tooltip: 'Customize Chat',
+                    icon: Icon(Icons.palette_outlined, color: p.textDark),
+                    onPressed: () => _showCustomizeSheet(
+                      context,
+                      widget.settings,
+                      () {
+                        setState(() {});
+                        widget.onThemeChanged();
+                      },
+                      activeThread: widget.thread,
+                      onClearChat: _clearRoomMessages,
                     ),
                   ),
-                  StreamBuilder<ChatRows>(
-                    stream: _supabase
-                        .from('device_access')
-                        .stream(primaryKey: ['device_id']),
-                    builder: (ctx, snap) {
-                      if (!snap.hasData) {
-                        return Text(
-                          'live sync',
-                          style: TextStyle(fontSize: 11.5, color: p.textMuted),
-                        );
-                      }
-                      final others = snap.data!
-                          .where((d) => d['device_id'] != widget.deviceId)
-                          .toList();
-                      final typingHere = others.any(
-                        (d) => d['typing_room'] == widget.thread.id,
-                      );
-                      if (typingHere) {
-                        return Text(
-                          'typing...',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            color: p.accent,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        );
-                      }
-                      final anyOnline = others.any((d) {
-                        final isOn = (d['is_online'] as bool?) ?? false;
-                        final last = DateTime.tryParse(
-                          (d['last_seen'] as String?) ?? '',
-                        )?.toLocal();
-                        final recent = last != null &&
-                            DateTime.now().difference(last).inSeconds < 60;
-                        return isOn || recent;
-                      });
-                      return Text(
-                        anyOnline ? 'online' : 'offline',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: anyOnline
-                              ? const Color(0xFF56A876)
-                              : p.textMuted,
-                        ),
+                  IconButton(
+                    tooltip: '11th & 12th Notes',
+                    icon: Icon(Icons.menu_book_outlined, color: p.textDark),
+                    onPressed: () {
+                      Navigator.of(context).pushAndRemoveUntil(
+                        MaterialPageRoute(builder: (_) => const NotesScreen()),
+                        (route) => route.isFirst,
                       );
                     },
                   ),
                 ],
-              ),
-            ],
-          ),
-          actions: [
-            IconButton(
-              tooltip: 'Customize Chat',
-              icon: Icon(Icons.palette_outlined, color: p.textDark),
-              onPressed: () => _showCustomizeSheet(
-                context,
-                widget.settings,
-                () {
-                  setState(() {});
-                  widget.onThemeChanged();
-                },
-                activeThread: widget.thread,
-              ),
-            ),
-            IconButton(
-              tooltip: '11th & 12th Notes',
-              icon: Icon(Icons.menu_book_outlined, color: p.textDark),
-              onPressed: () {
-                Navigator.of(context).pushAndRemoveUntil(
-                  MaterialPageRoute(builder: (_) => const NotesScreen()),
-                  (route) => route.isFirst,
-                );
-              },
-            ),
-          ],
         ),
         body: Container(
           decoration: wallpaper != null
@@ -1536,11 +2089,32 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                         child: CircularProgressIndicator(color: p.accent),
                       );
                     }
-                    final messages = snapshot.data!;
+                    final allMessages = snapshot.data!;
+                    _markUnreadAsRead(allMessages);
+
+                    final messages = _chatSearchQuery.isEmpty
+                        ? allMessages
+                        : allMessages.where((m) {
+                            final txt =
+                                ((m['text'] as String?) ?? '').toLowerCase();
+                            return txt.contains(_chatSearchQuery.toLowerCase());
+                          }).toList();
+
+                    if (_chatSearchQuery.isEmpty &&
+                        allMessages.length > _lastRenderedCount) {
+                      final isInitialLoad = _lastRenderedCount == 0;
+                      _lastRenderedCount = allMessages.length;
+                      _scrollToBottom(jump: isInitialLoad);
+                    } else if (_chatSearchQuery.isEmpty) {
+                      _lastRenderedCount = allMessages.length;
+                    }
+
                     if (messages.isEmpty) {
                       return Center(
                         child: Text(
-                          'Say hi to ${widget.thread.name}',
+                          _chatSearchQuery.isNotEmpty
+                              ? 'No matching messages'
+                              : 'Say hi to ${widget.thread.name}',
                           style: TextStyle(color: p.textMuted, fontSize: 14),
                         ),
                       );
@@ -1718,7 +2292,8 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
     final imageUrl = msg['image_url'] as String?;
     final replyTo = msg['reply_to_text'] as String?;
     final reaction = msg['reaction'] as String?;
-    final time = _formatTime(msg['created_at'] as String?);
+    final isRead = (msg['is_read'] as bool?) ?? false;
+    final time = _formatShortTime(msg['created_at'] as String?);
 
     return GestureDetector(
       onLongPress: () => _showMessageActions(msg, isMe),
@@ -1779,27 +2354,37 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                   if (imageUrl != null && imageUrl.isNotEmpty)
                     Padding(
                       padding: EdgeInsets.only(bottom: text.isNotEmpty ? 6 : 0),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(12),
-                        child: Image.network(
-                          imageUrl,
-                          width: 220,
-                          fit: BoxFit.cover,
-                          loadingBuilder: (_, child, progress) {
-                            if (progress == null) return child;
-                            return const SizedBox(
-                              width: 220,
-                              height: 140,
-                              child: Center(
-                                child: CircularProgressIndicator(),
-                              ),
-                            );
-                          },
-                          errorBuilder: (_, __, ___) => const SizedBox(
+                      child: GestureDetector(
+                        onTap: () {
+                          Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) =>
+                                  _FullScreenImageScreen(imageUrl: imageUrl),
+                            ),
+                          );
+                        },
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Image.network(
+                            imageUrl,
                             width: 220,
-                            height: 100,
-                            child: Center(
-                              child: Icon(Icons.broken_image_outlined),
+                            fit: BoxFit.cover,
+                            loadingBuilder: (_, child, progress) {
+                              if (progress == null) return child;
+                              return const SizedBox(
+                                width: 220,
+                                height: 140,
+                                child: Center(
+                                  child: CircularProgressIndicator(),
+                                ),
+                              );
+                            },
+                            errorBuilder: (_, __, ___) => const SizedBox(
+                              width: 220,
+                              height: 100,
+                              child: Center(
+                                child: Icon(Icons.broken_image_outlined),
+                              ),
                             ),
                           ),
                         ),
@@ -1825,9 +2410,9 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                       if (isMe) ...[
                         const SizedBox(width: 4),
                         Icon(
-                          Icons.done_all_rounded,
+                          isRead ? Icons.done_all_rounded : Icons.done_rounded,
                           size: 14,
-                          color: p.accent,
+                          color: isRead ? p.accent : p.textMuted,
                         ),
                       ],
                     ],
@@ -1859,6 +2444,45 @@ class _ChatRoomScreenState extends State<_ChatRoomScreen> {
                 ),
               ),
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FullScreenImageScreen extends StatelessWidget {
+  final String imageUrl;
+
+  const _FullScreenImageScreen({required this.imageUrl});
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        iconTheme: const IconThemeData(color: Colors.white),
+        elevation: 0,
+      ),
+      body: Center(
+        child: InteractiveViewer(
+          minScale: 0.8,
+          maxScale: 4.0,
+          child: Image.network(
+            imageUrl,
+            fit: BoxFit.contain,
+            loadingBuilder: (_, child, progress) {
+              if (progress == null) return child;
+              return const Center(
+                child: CircularProgressIndicator(color: Colors.white),
+              );
+            },
+            errorBuilder: (_, __, ___) => const Icon(
+              Icons.broken_image_outlined,
+              color: Colors.white54,
+              size: 48,
+            ),
+          ),
         ),
       ),
     );
